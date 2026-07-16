@@ -1,0 +1,57 @@
+import numpy as np
+import pytest
+
+from openpi import transforms
+from openpi.policies import sharpa_policy
+from openpi.shared import normalize
+from openpi.training import config
+
+
+def test_sharpa_fixed_quantiles_skip_rot6d_normalization():
+    specs = config.LeRobotSharpaDataConfig().fixed_quantile_stats
+    specs_by_dimension = {(spec.key, spec.index): (spec.q01, spec.q99) for spec in specs}
+    expected = {
+        **{("state", index): (-1.0, 1.0) for index in sharpa_policy.ROTATION_6D_INDICES},
+        **{("actions", index): (-1.0, 1.0) for index in sharpa_policy.ROTATION_6D_INDICES},
+        ("state", sharpa_policy.SKILL_INDEX): (0.0, 1.0),
+        ("actions", sharpa_policy.SKILL_INDEX): (0.0, 1.0),
+    }
+
+    assert specs_by_dimension == expected
+
+    raw_stats = {}
+    for key in ("state", "actions"):
+        running_stats = normalize.RunningStats()
+        running_stats.update(
+            np.stack(
+                (
+                    np.linspace(-4.0, 2.0, sharpa_policy.STATE_DIM, dtype=np.float32),
+                    np.linspace(3.0, 8.0, sharpa_policy.STATE_DIM, dtype=np.float32),
+                )
+            )
+        )
+        raw_stats[key] = running_stats.get_statistics()
+
+    with pytest.raises(ValueError, match=r"Fixed quantile mismatch for state\[3\]"):
+        normalize.validate_fixed_quantiles(raw_stats, specs)
+
+    norm_stats = normalize.apply_fixed_quantiles(raw_stats, specs)
+    normalize.validate_fixed_quantiles(norm_stats, specs)
+
+    rotation_6d = np.array([0.8, 0.6, 0.0, -0.6, 0.8, 0.0], dtype=np.float32)
+    sample = {
+        "state": np.zeros(sharpa_policy.STATE_DIM, dtype=np.float32),
+        "actions": np.zeros((2, sharpa_policy.ACTION_DIM), dtype=np.float32),
+    }
+    sample["state"][3:9] = rotation_6d
+    sample["actions"][:, 3:9] = rotation_6d
+    sample["state"][sharpa_policy.SKILL_INDEX] = 1.0
+    sample["actions"][:, sharpa_policy.SKILL_INDEX] = [0.0, 1.0]
+
+    normalized = transforms.Normalize(norm_stats, use_quantiles=True)(sample)
+
+    np.testing.assert_allclose(normalized["state"][3:9], rotation_6d, atol=2e-6)
+    np.testing.assert_allclose(normalized["actions"][:, 3:9], np.broadcast_to(rotation_6d, (2, 6)), atol=2e-6)
+    assert not np.isclose(normalized["state"][0], sample["state"][0])
+    np.testing.assert_allclose(normalized["state"][sharpa_policy.SKILL_INDEX], 1.0, atol=3e-6)
+    np.testing.assert_allclose(normalized["actions"][:, sharpa_policy.SKILL_INDEX], [-1.0, 1.0], atol=3e-6)

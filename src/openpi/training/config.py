@@ -20,6 +20,7 @@ import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
+import openpi.policies.sharpa_policy as sharpa_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
@@ -82,6 +83,10 @@ class DataConfig:
     # If true, will use quantile normalization. Otherwise, normal z-score normalization will be used.
     use_quantile_norm: bool = False
 
+    # Optional semantic quantile ranges for bounded vector dimensions. These
+    # are applied while computing stats and validated during training/inference.
+    fixed_quantile_stats: Sequence[_normalize.FixedQuantileStat] = ()
+
     # Names of keys that will be used by the data loader to generate the action sequence. The length of the
     # sequence is defined by the `action_horizon` field in the model config. This should be adjusted if your
     # LeRobot dataset is using different keys to represent the action.
@@ -89,6 +94,10 @@ class DataConfig:
 
     # If true, will use the LeRobot dataset task to define the prompt.
     prompt_from_task: bool = False
+
+    # Restricting video keys avoids decoding modalities that are not consumed
+    # by the policy.
+    video_keys: Sequence[str] | None = None
 
     # Only used for RLDS data loader (ie currently only used for DROID).
     rlds_data_dir: str | None = None
@@ -352,6 +361,66 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotSharpaDataConfig(DataConfigFactory):
+    """LeRobot pipeline for the Sharpa single-arm + dexterous-hand setup.
+
+    The on-disk state and action are both 32D. Their first 31 dimensions are
+    the physical robot state/action and dimension 31 is respectively the
+    current atomic-skill state and the desired atomic-skill state.
+    """
+
+    default_prompt: str | None = None
+
+    # Repacking only runs for LeRobot samples. Policy clients send these
+    # canonical keys directly at inference time.
+    repack_transforms: tyro.conf.Suppress[_transforms.Group] = dataclasses.field(
+        default=_transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/image": "observation.images.head",
+                        "observation/wrist_image": "observation.images.right_hand",
+                        "observation/state": "observation.state",
+                        "actions": "action",
+                        "prompt": "prompt",
+                    }
+                )
+            ]
+        )
+    )
+    action_sequence_keys: Sequence[str] = ("action",)
+    fixed_quantile_stats: Sequence[_normalize.FixedQuantileStat] = (
+        # Rot6D already lies in [-1, 1]. Keep its six coupled components in
+        # their geometric coordinate system instead of applying independent
+        # data-dependent quantile scales and offsets.
+        *(_normalize.FixedQuantileStat("state", index, -1.0, 1.0) for index in sharpa_policy.ROTATION_6D_INDICES),
+        *(_normalize.FixedQuantileStat("actions", index, -1.0, 1.0) for index in sharpa_policy.ROTATION_6D_INDICES),
+        _normalize.FixedQuantileStat("state", sharpa_policy.SKILL_INDEX, 0.0, 1.0),
+        _normalize.FixedQuantileStat("actions", sharpa_policy.SKILL_INDEX, 0.0, 1.0),
+    )
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        if model_config.model_type is not ModelType.PI05:
+            raise ValueError(f"This Sharpa config requires PI0.5, got {model_config.model_type}.")
+        if model_config.action_dim != sharpa_policy.ACTION_DIM:
+            raise ValueError(f"Sharpa requires action_dim={sharpa_policy.ACTION_DIM}, got {model_config.action_dim}.")
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=self.repack_transforms,
+            data_transforms=_transforms.Group(
+                inputs=[sharpa_policy.SharpaInputs(model_type=model_config.model_type)],
+                outputs=[sharpa_policy.SharpaOutputs()],
+            ),
+            model_transforms=ModelTransformFactory(default_prompt=self.default_prompt)(model_config),
+            action_sequence_keys=self.action_sequence_keys,
+            fixed_quantile_stats=self.fixed_quantile_stats,
+            video_keys=("observation.images.head", "observation.images.right_hand"),
         )
 
 
@@ -760,6 +829,31 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         pytorch_weight_path="/path/to/your/pytorch_weight_path",
         num_train_steps=30_000,
+    ),
+    #
+    # Fine-tuning PI0.5 for the Sharpa single-arm + dexterous-hand setup.
+    #
+    TrainConfig(
+        name="pi05_sharpa_single_arm",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=16,
+        ),
+        data=LeRobotSharpaDataConfig(
+            # This can be overridden from the CLI when the dataset is moved or uploaded.
+            repo_id="/home/zsh/download/eco65_sharpa_pick_6d",
+            assets=AssetsConfig(asset_id="sharpa_single_arm"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+        batch_size=32,
+        policy_metadata={
+            "physical_action_dim": 31,
+            "skill_index": 31,
+            "rotation_6d_convention": "column_pair",
+        },
     ),
     #
     # Fine-tuning Aloha configs.

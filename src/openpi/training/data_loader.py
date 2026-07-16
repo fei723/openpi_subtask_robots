@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 import openpi.models.model as _model
+import openpi.shared.normalize as _normalize
 import openpi.training.config as _config
 from openpi.training.droid_rlds_dataset import DroidRldsDataset
 import openpi.transforms as _transforms
@@ -145,6 +146,17 @@ def create_torch_dataset(
         },
     )
 
+    if data_config.video_keys is not None:
+        requested_video_keys = set(data_config.video_keys)
+        available_video_keys = set(dataset.meta.video_keys)
+        if missing_video_keys := requested_video_keys - available_video_keys:
+            raise ValueError(f"Requested LeRobot video keys are missing: {sorted(missing_video_keys)}")
+        dataset.meta.info["features"] = {
+            key: feature
+            for key, feature in dataset.meta.info["features"].items()
+            if feature["dtype"] != "video" or key in requested_video_keys
+        }
+
     if data_config.prompt_from_task:
         dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
 
@@ -179,6 +191,7 @@ def transform_dataset(dataset: Dataset, data_config: _config.DataConfig, *, skip
                 "Make sure to run `scripts/compute_norm_stats.py --config-name=<your-config>`."
             )
         norm_stats = data_config.norm_stats
+        _normalize.validate_fixed_quantiles(norm_stats, data_config.fixed_quantile_stats)
 
     return TransformedDataset(
         dataset,
@@ -207,6 +220,7 @@ def transform_iterable_dataset(
                 "Make sure to run `scripts/compute_norm_stats.py --config-name=<your-config>`."
             )
         norm_stats = data_config.norm_stats
+        _normalize.validate_fixed_quantiles(norm_stats, data_config.fixed_quantile_stats)
 
     return IterableTransformedDataset(
         dataset,
