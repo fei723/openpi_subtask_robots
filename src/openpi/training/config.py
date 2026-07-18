@@ -843,11 +843,13 @@ _CONFIGS = [
         data=LeRobotSharpaDataConfig(
             # OpenPI-ready derivative: initial alignment removed and Rot6D stored as column pairs.
             # This can be overridden from the CLI when the dataset is moved or uploaded.
-            repo_id="/home/zsh/download/eco65_sharpa_pick_0717_openpi",
+            repo_id="/public/hz_nas/suohang/data/sharpa_pick_0717_fix",
             assets=AssetsConfig(asset_id="sharpa_single_arm"),
             base_config=DataConfig(prompt_from_task=True),
         ),
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/public/hz_nas/suohang/model/openpi-assets/checkpoints/pi05_base/params"
+        ),
         num_train_steps=30_000,
         batch_size=32,
         policy_metadata={
