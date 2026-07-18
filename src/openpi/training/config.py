@@ -841,8 +841,9 @@ _CONFIGS = [
             action_horizon=16,
         ),
         data=LeRobotSharpaDataConfig(
+            # OpenPI-ready derivative: initial alignment removed and Rot6D stored as column pairs.
             # This can be overridden from the CLI when the dataset is moved or uploaded.
-            repo_id="/home/zsh/download/eco65_sharpa_pick_6d",
+            repo_id="/home/zsh/download/eco65_sharpa_pick_0717_openpi",
             assets=AssetsConfig(asset_id="sharpa_single_arm"),
             base_config=DataConfig(prompt_from_task=True),
         ),
