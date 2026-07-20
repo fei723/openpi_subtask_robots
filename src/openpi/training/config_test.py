@@ -55,3 +55,18 @@ def test_sharpa_fixed_quantiles_skip_rot6d_normalization():
     assert not np.isclose(normalized["state"][0], sample["state"][0])
     np.testing.assert_allclose(normalized["state"][sharpa_policy.SKILL_INDEX], 1.0, atol=3e-6)
     np.testing.assert_allclose(normalized["actions"][:, sharpa_policy.SKILL_INDEX], [-1.0, 1.0], atol=3e-6)
+
+
+def test_sharpa_policy_metadata_matches_unified_32d_output_schema():
+    train_config = config.get_config("pi05_sharpa_single_arm")
+    metadata = train_config.policy_metadata
+
+    assert metadata is not None
+    assert train_config.model.action_dim == sharpa_policy.ACTION_DIM
+    assert metadata["output_schema_version"] == 1
+    assert metadata["state_dim"] == sharpa_policy.STATE_DIM
+    assert metadata["action_dim"] == sharpa_policy.ACTION_DIM
+    assert metadata["controller_action_dim"] == sharpa_policy.PHYSICAL_ACTION_DIM
+    assert metadata["skill_index"] == sharpa_policy.SKILL_INDEX
+    assert metadata["skill_embedded_in_actions"] is True
+    assert metadata["skill_score_range"] == [0.0, 1.0]

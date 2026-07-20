@@ -159,23 +159,31 @@ def test_sharpa_inputs_maps_images_and_converts_actions():
     )
 
 
-def test_sharpa_outputs_splits_skill_score_and_optional_trigger():
+def test_sharpa_outputs_returns_full_actions_and_optional_trigger():
     state = _make_state(
         position=np.array([-0.2, 0.4, 0.8], dtype=np.float32),
         rotation=_rotation_z(-0.5) @ _rotation_x(0.2),
     )
     absolute_actions = _make_absolute_actions(horizon=3)
-    absolute_actions[:, 31] = np.array([0.1, 0.6, 0.9], dtype=np.float32)
+    absolute_actions[:, 31] = np.array([-0.2, 0.6, 1.2], dtype=np.float32)
     local_actions = sharpa_policy.absolute_actions_to_local(state, absolute_actions)
 
     result = sharpa_policy.SharpaOutputs()({"state": state, "actions": local_actions})
     thresholded = sharpa_policy.SharpaOutputs(skill_threshold=0.6)({"state": state, "actions": local_actions})
 
-    assert set(result) == {"actions", "skill_score"}
-    assert result["actions"].shape == (3, sharpa_policy.PHYSICAL_ACTION_DIM)
-    assert result["skill_score"].shape == (3,)
-    np.testing.assert_allclose(result["actions"], absolute_actions[:, :31], atol=2e-6)
-    np.testing.assert_array_equal(result["skill_score"], absolute_actions[:, 31])
+    assert set(result) == {"actions"}
+    assert result["actions"].shape == (3, sharpa_policy.ACTION_DIM)
+    assert result["actions"].dtype == np.float32
+    np.testing.assert_allclose(
+        result["actions"][:, : sharpa_policy.SKILL_INDEX],
+        absolute_actions[:, : sharpa_policy.SKILL_INDEX],
+        atol=2e-6,
+    )
+    np.testing.assert_allclose(
+        result["actions"][:, sharpa_policy.SKILL_INDEX],
+        np.array([0.0, 0.6, 1.0], dtype=np.float32),
+    )
+    assert set(thresholded) == {"actions", "skill_trigger"}
     np.testing.assert_array_equal(thresholded["skill_trigger"], [False, False, True])
 
 

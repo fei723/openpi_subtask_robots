@@ -251,14 +251,11 @@ def _select_episodes(args: Args, total_episodes: int) -> tuple[int, ...]:
 
 
 def _extract_prediction(output: dict[str, Any], action_horizon: int) -> np.ndarray:
-    physical_actions = np.asarray(output["actions"], dtype=np.float32)
-    skill_score = np.asarray(output["skill_score"], dtype=np.float32)
-    expected_physical_shape = (action_horizon, sharpa_policy.PHYSICAL_ACTION_DIM)
-    if physical_actions.shape != expected_physical_shape:
-        raise ValueError(f"Expected policy actions shape {expected_physical_shape}, got {physical_actions.shape}.")
-    if skill_score.shape != (action_horizon,):
-        raise ValueError(f"Expected skill_score shape ({action_horizon},), got {skill_score.shape}.")
-    return np.concatenate((physical_actions, skill_score[:, None]), axis=-1)
+    actions = np.asarray(output["actions"], dtype=np.float32)
+    expected_shape = (action_horizon, sharpa_policy.ACTION_DIM)
+    if actions.shape != expected_shape:
+        raise ValueError(f"Expected policy actions shape {expected_shape}, got {actions.shape}.")
+    return actions
 
 
 def _normalize_local_actions(

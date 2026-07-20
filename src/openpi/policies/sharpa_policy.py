@@ -1,8 +1,13 @@
 """Input and output transforms for the single-arm Sharpa policy.
 
-The physical state and action layout is 32-dimensional::
+The canonical policy state and action layout is 32-dimensional::
 
     [ee_position(3), ee_rotation_6d(6), hand_joints(22), skill(1)]
+
+The first 31 action dimensions are physical controller targets; the final
+dimension is the skill score.  The policy server returns all 32 dimensions in
+the ``actions`` array, and the robot client is responsible for separating the
+physical prefix from the skill score.
 
 The dataset stores absolute end-effector targets.  The model is trained on an
 SE(3) action relative to the end-effector pose at the start of the action
@@ -228,11 +233,12 @@ class SharpaInputs(transforms.DataTransformFn):
 
 @dataclasses.dataclass(frozen=True)
 class SharpaOutputs(transforms.DataTransformFn):
-    """Convert local model actions back to absolute controller targets.
+    """Convert local model actions back to the canonical absolute 32D layout.
 
-    ``skill_threshold`` is optional so deployment code can own skill gating.
-    When provided, the output additionally contains a boolean
-    ``skill_trigger`` sequence.
+    The returned ``actions`` array keeps the skill score at ``SKILL_INDEX``;
+    only that dimension is clipped to ``[0, 1]``.  ``skill_threshold`` is
+    optional so deployment code can request a derived boolean
+    ``skill_trigger`` sequence without changing the canonical action layout.
     """
 
     skill_threshold: float | None = None
@@ -247,12 +253,11 @@ class SharpaOutputs(transforms.DataTransformFn):
 
         state = np.asarray(data["state"], dtype=np.float32)
         actions = np.asarray(data["actions"], dtype=np.float32)
-        absolute_actions = local_actions_to_absolute(state, actions)
+        absolute_actions = np.asarray(local_actions_to_absolute(state, actions), dtype=np.float32)
+        absolute_actions = absolute_actions.copy()
+        absolute_actions[..., SKILL_INDEX] = np.clip(absolute_actions[..., SKILL_INDEX], 0.0, 1.0)
 
-        result = {
-            "actions": np.asarray(absolute_actions[..., :PHYSICAL_ACTION_DIM], dtype=np.float32),
-            "skill_score": np.asarray(np.clip(absolute_actions[..., SKILL_INDEX], 0.0, 1.0), dtype=np.float32),
-        }
+        result = {"actions": absolute_actions}
         if self.skill_threshold is not None:
-            result["skill_trigger"] = result["skill_score"] > self.skill_threshold
+            result["skill_trigger"] = absolute_actions[..., SKILL_INDEX] > self.skill_threshold
         return result
