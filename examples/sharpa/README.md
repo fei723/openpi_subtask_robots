@@ -35,6 +35,75 @@ uv run examples/sharpa/repair_sharpa_dataset.py \
 JAX_PLATFORMS=cpu uv run pytest -q examples/sharpa/repair_sharpa_dataset_test.py
 ```
 
+## PI0.5 真机 Client
+
+真机侧只有两个生产文件：
+
+- `real_client.py`：连接通用 OpenPI WebSocket Server，校验 32D 协议，组装观测、解析动作块并按指定频率调度；
+- `hardware.py`：ECO65 机械臂、Sharpa 22D 手和两路相机的唯一硬件边界。
+
+`hardware.py` 当前故意只保留接口，`create_hardware()` 会抛出 `NotImplementedError`。需要在这个文件中实现同步读取观测、下发绝对 EE/手关节目标、reset、hold、急停和资源释放。机械臂若只接受关节目标，IK 也属于该硬件实现。坐标系、单位、关节顺序、安全限位和 watchdog 必须复用数据采集与现有运控栈的定义，不能由 Client 猜测。
+
+硬件实现的验收边界是：构造和只读观测不能使能运动；`read_observation()` 必须返回同一时刻语义下的 `xyz + R_base_ee + 22D hand + 两路 RGB`；`command_targets()` 接收绝对目标并在下发前执行工作空间、关节、速度和碰撞限制；watchdog 必须运行在不依赖 Python、网络和推理 Server 的底层；相机 SDK 如果输出 BGR，必须在硬件层转换为 HWC RGB `uint8`。当前 LeRobot 元数据没有记录手关节单位，接入前必须从采集代码和控制器代码共同确认，不能只根据字段名假定为弧度。
+
+下位机不需要安装 JAX、训练代码或模型权重。可以建立独立的轻量环境，只安装通用 Client 和现场硬件依赖：
+
+```bash
+python3.11 -m venv .venv-sharpa-client
+source .venv-sharpa-client/bin/activate
+python -m pip install -e packages/openpi-client
+# 再安装 hardware.py 实现所需的 ECO65 / Sharpa / 相机 SDK。
+```
+
+GPU 机器继续使用通用 Server，不需要新增 Sharpa Server：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 \
+XLA_PYTHON_CLIENT_PREALLOCATE=false \
+uv run scripts/serve_policy.py \
+  --port 8000 \
+  policy:checkpoint \
+  --policy.config pi05_sharpa_single_arm \
+  --policy.dir /path/to/pi05_sharpa_single_arm/59999
+```
+
+硬件接口实现后，先在下位机做只读推理测试。没有 `--enable-motion` 时，Client 会读取真机观测并调用 Server，但不会下发动作：
+
+```bash
+python examples/sharpa/real_client.py \
+  --host <GPU_SERVER_IP> \
+  --port 8000 \
+  --inference-timeout-seconds 120 \
+  --prompt "pick up the apple and place it in the bowl" \
+  --execute-steps 1 \
+  --max-steps 10
+```
+
+确认 observation、Server 返回值和硬件安全层后，才显式允许运动：
+
+```bash
+python examples/sharpa/real_client.py \
+  --host <GPU_SERVER_IP> \
+  --port 8000 \
+  --inference-timeout-seconds 5 \
+  --prompt "pick up the apple and place it in the bowl" \
+  --execute-steps 1 \
+  --max-steps 10 \
+  --enable-motion
+```
+
+`--execute-steps` 表示每次从 Server 返回的 action chunk 中实际执行多少步。Client 不根据当前源码猜测 checkpoint horizon，而是检查该值不超过本次响应的真实 `H`。当前数据集采集频率为 30 Hz，因此 chunk 内动作调度的 `--control-hz` 默认 30；这不会改变模型的 action horizon。同步 Client 会在两个 chunk 之间等待采集观测和 Server 推理，因此跨 chunk 的命令间隔还会包含推理延迟，并不保证全程无缝 30 Hz。底层控制必须持续保持/插值最后一个有效目标，并具备独立于 Python、网络和 Server 的短周期 watchdog。若后续实测要求连续无间隙控制，应在明确观测时序后增加异步推理与动作双缓冲，不能仅调大 `--execute-steps` 来掩盖延迟。
+
+`--inference-timeout-seconds` 必须显式指定；一次推理超过该值会进入异常路径并调用硬件急停。这个应用层超时不能替代底层 watchdog。首次 JAX 推理可能包含编译时间，开始真机运动前应先用只读模式完成 Server 预热，并根据实测推理延迟确定该值。`--reset-on-start` 可能移动机器人，所以只有同时传入 `--enable-motion` 才允许使用。收到 `SIGTERM` 或 `Ctrl-C` 时，Client 会走 hold 和资源释放流程。
+
+Server 返回的每个动作都是统一的 32D 绝对目标：`xyz(3) + Rot6D(6) + hand(22) + skill(1)`。Client 会先校验所选 action block 的全部 32D 动作，再将 Rot6D 投影回旋转矩阵，只把前 31 维交给 `hardware.py`。当前训练数据没有 skill 正样本，也没有实现原子技能执行，因此观测端强制 `skill=0`，预测端 skill 只做 `[0, 1]` 范围校验，绝不会触发硬件行为。将来接入原子技能必须升级并显式校验协议，而不是复用当前 Client 的隐藏阈值。
+
+不连接真机的 Client 回归测试：
+
+```bash
+uv run pytest -q examples/sharpa/real_client_test.py
+```
+
 ## PI0.5 checkpoint 开环验证
 
 `evaluate_open_loop.py` 用于验证基础 PI0.5 或 Sharpa 微调 checkpoint 的离线动作拟合效果。由于当前 checkpoint 不保存训练时的 horizon，调用者必须通过 `--action-horizon H` 明确给出该 checkpoint 实际使用的值，脚本不会从当前源码配置中猜测。评估以 H 帧为一个 chunk：仅在 chunk 起点读一次数据集中的 state、两路图像和 prompt，随后一次性预测 H 步动作，并与 `action[t:t+H]` 比较。episode 尾部由 LeRobot 补齐的 action 会通过 `action_is_pad` 排除，因此每个真实动作帧只计一次。
