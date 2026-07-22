@@ -74,10 +74,11 @@ python examples/sharpa/real_client.py \
   --host <GPU_SERVER_IP> \
   --port 8000 \
   --inference-timeout-seconds 120 \
-  --prompt "pick up the apple and place it in the bowl" \
   --execute-steps 1 \
   --max-steps 10
 ```
+
+`--prompt` 不传时默认使用训练数据中的任务文本 `pick up the apple and place it in the bowl`；只有执行其他任务时才需要显式覆盖。
 
 确认 observation、Server 返回值和硬件安全层后，才显式允许运动：
 
@@ -86,7 +87,6 @@ python examples/sharpa/real_client.py \
   --host <GPU_SERVER_IP> \
   --port 8000 \
   --inference-timeout-seconds 5 \
-  --prompt "pick up the apple and place it in the bowl" \
   --execute-steps 1 \
   --max-steps 10 \
   --enable-motion

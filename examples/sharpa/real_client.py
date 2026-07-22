@@ -32,6 +32,8 @@ ACTION_DIM = 32
 CONTROLLER_ACTION_DIM = 31
 SKILL_INDEX = 31
 ROTATION_EPS = 1e-8
+# 默认指令必须与训练数据中的自然语言任务保持一致；其他任务仍可通过 --prompt 显式覆盖。
+DEFAULT_PROMPT = "pick up the apple and place it in the bowl"
 
 _EXPECTED_SERVER_METADATA: dict[str, Any] = {
     "output_schema_version": 1,
@@ -362,7 +364,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         help="Maximum wait for one Server inference response; timeout triggers hardware emergency-stop.",
     )
-    parser.add_argument("--prompt", required=True, help="Language instruction for the task.")
+    parser.add_argument(
+        "--prompt",
+        default=DEFAULT_PROMPT,
+        help=f"Language instruction for the task (default: {DEFAULT_PROMPT!r}).",
+    )
     parser.add_argument(
         "--execute-steps",
         required=True,

@@ -838,7 +838,8 @@ _CONFIGS = [
         model=pi0_config.Pi0Config(
             pi05=True,
             action_dim=32,
-            action_horizon=16,
+            # 该配置与 pi05_sharpa_single_arm_h50_v1 checkpoint 保持一致。
+            action_horizon=50,
         ),
         data=LeRobotSharpaDataConfig(
             # OpenPI-ready derivative: initial alignment removed and Rot6D stored as column pairs.
