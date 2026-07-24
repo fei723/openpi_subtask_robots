@@ -6,6 +6,7 @@
 #     > training_sh/log_sharpa_pi05.log 2>&1 &
 #
 # 一次性环境初始化：
+#   export UV_PROJECT_ENVIRONMENT="${HOME}/.local/share/openpi-venvs/openpi-sharpa-single-arm"
 #   GIT_LFS_SKIP_SMUDGE=1 uv sync
 #   GIT_LFS_SKIP_SMUDGE=1 uv pip install -e .
 #
@@ -26,6 +27,7 @@
 #   SHARPA_BATCH_SIZE=32
 #   SHARPA_FSDP_DEVICES=8
 #   OPENPI_FFMPEG_LIB_DIR=/path/to/ffmpeg/lib
+#   UV_PROJECT_ENVIRONMENT=/path/to/machine-local/venv
 
 set -Eeuo pipefail
 
@@ -54,6 +56,8 @@ FSDP_DEVICES="${SHARPA_FSDP_DEVICES:-8}"
 SAVE_INTERVAL="${SHARPA_SAVE_INTERVAL:-10000}"
 KEEP_PERIOD="${SHARPA_KEEP_PERIOD:-10000}"
 FFMPEG_LIB_DIR="${OPENPI_FFMPEG_LIB_DIR:-/root/miniconda3/envs/openpi/lib}"
+# 代码位于共享 NAS，但 Python 环境必须由每台机器独立维护。
+export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-${HOME}/.local/share/openpi-venvs/openpi-sharpa-single-arm}"
 RUN_MODE="${1:-resume}"
 RUN_TRAINING=1
 

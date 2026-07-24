@@ -30,11 +30,15 @@ uv run scripts/compute_norm_stats.py \
 `pi05_sharpa_single_arm_h50_skillv1_v1` 实验：
 
 ```bash
+export UV_PROJECT_ENVIRONMENT="${HOME}/.local/share/openpi-venvs/openpi-sharpa-single-arm"
+GIT_LFS_SKIP_SMUDGE=1 uv sync
+
 nohup bash training_sh/start_sharpa_pi05.sh \
   > training_sh/log_sharpa_pi05_h50_skillv1.log 2>&1 &
 ```
 
-数据路径、实验名、训练步数、worker 数等均可通过启动脚本顶部列出的环境变量覆盖。
+代码可以位于共享 NAS，但每台机器必须使用自己的 `UV_PROJECT_ENVIRONMENT`；
+不能共享 `.venv`。数据路径、实验名、训练步数、worker 数等均可通过启动脚本顶部列出的环境变量覆盖。
 
 ## PI0.5 真机 Client
 
