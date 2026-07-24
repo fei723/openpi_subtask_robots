@@ -78,7 +78,9 @@ python examples/sharpa/real_client.py \
   --max-steps 10
 ```
 
-`--prompt` 不传时默认使用训练数据中的任务文本 `pick up the apple and place it in the bowl`；只有执行其他任务时才需要显式覆盖。
+`--prompt` 不传时默认使用训练数据中的任务文本
+`Pick up the orange, rotate it until the label is visible, then place it on the fruit tray.`；
+只有执行其他任务时才需要显式覆盖。
 
 确认 observation、Server 返回值和硬件安全层后，才显式允许运动：
 

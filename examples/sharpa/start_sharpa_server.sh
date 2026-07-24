@@ -2,7 +2,7 @@
 
 # 在 GPU 机器上启动 Sharpa PI0.5 WebSocket Server。
 #
-# 直接启动（默认使用 dz 上训练得到的 H=50、59999 step checkpoint）：
+# 直接启动（默认使用 dz 上带 skill 的 H=50、59999 step checkpoint）：
 #   bash examples/sharpa/start_sharpa_server.sh
 #
 # 临时覆盖配置：
@@ -15,7 +15,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 
 # 所有配置均可通过同名环境变量覆盖，避免为不同机器反复修改脚本。
-CHECKPOINT_DIR="${CHECKPOINT_DIR:-/home/dz/checkpoints/openpi/pi05_sharpa_single_arm/pi05_sharpa_single_arm_h50_v1/59999}"
+CHECKPOINT_DIR="${CHECKPOINT_DIR:-/home/dz/checkpoints/openpi/pi05_sharpa_single_arm/pi05_sharpa_single_arm_h50_skillv1_v1/59999}"
 POLICY_CONFIG="${POLICY_CONFIG:-pi05_sharpa_single_arm}"
 PORT="${PORT:-8000}"
 GPU_ID="${GPU_ID:-0}"

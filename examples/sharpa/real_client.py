@@ -33,7 +33,7 @@ CONTROLLER_ACTION_DIM = 31
 SKILL_INDEX = 31
 ROTATION_EPS = 1e-8
 # 默认指令必须与训练数据中的自然语言任务保持一致；其他任务仍可通过 --prompt 显式覆盖。
-DEFAULT_PROMPT = "pick up the apple and place it in the bowl"
+DEFAULT_PROMPT = "Pick up the orange, rotate it until the label is visible, then place it on the fruit tray."
 
 _EXPECTED_SERVER_METADATA: dict[str, Any] = {
     "output_schema_version": 1,
