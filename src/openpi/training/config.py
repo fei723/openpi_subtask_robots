@@ -838,21 +838,25 @@ _CONFIGS = [
         model=pi0_config.Pi0Config(
             pi05=True,
             action_dim=32,
-            # 该配置与 pi05_sharpa_single_arm_h50_v1 checkpoint 保持一致。
+            # 与 Sharpa skillv1 训练和真机部署统一使用 H=50。
             action_horizon=50,
         ),
         data=LeRobotSharpaDataConfig(
-            # OpenPI-ready derivative: initial alignment removed and Rot6D stored as column pairs.
-            # This can be overridden from the CLI when the dataset is moved or uploaded.
-            repo_id="/public/hz_nas/suohang/data/sharpa_pick_0717_fix",
+            # 服务器实际训练使用的低分辨率 skillv1 数据; 启动脚本仍可通过
+            # --data.repo-id 覆盖, 避免迁移机器时修改代码。
+            repo_id="/public/hz_nas/suohang/data/eco65_sharpa_skillv1_0722_openpi_lowres",
             assets=AssetsConfig(asset_id="sharpa_single_arm"),
             base_config=DataConfig(prompt_from_task=True),
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader(
             "/public/hz_nas/suohang/model/openpi-assets/checkpoints/pi05_base/params"
         ),
-        num_train_steps=30_000,
+        num_train_steps=60_000,
         batch_size=32,
+        num_workers=16,
+        save_interval=10_000,
+        keep_period=10_000,
+        fsdp_devices=8,
         policy_metadata={
             "output_schema_version": 1,
             "state_dim": sharpa_policy.STATE_DIM,

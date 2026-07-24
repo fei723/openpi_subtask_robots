@@ -17,6 +17,15 @@
 #
 # 临时不上传 checkpoint：
 #   UPLOAD_CHECKPOINTS=0 bash training_sh/start_sharpa_pi05.sh
+#
+# 常用覆盖项：
+#   SHARPA_DATASET_DIR=/path/to/dataset
+#   SHARPA_EXP_NAME=my_experiment
+#   SHARPA_NUM_TRAIN_STEPS=60000
+#   SHARPA_NUM_WORKERS=16
+#   SHARPA_BATCH_SIZE=32
+#   SHARPA_FSDP_DEVICES=8
+#   OPENPI_FFMPEG_LIB_DIR=/path/to/ffmpeg/lib
 
 set -Eeuo pipefail
 
@@ -29,15 +38,22 @@ finish() {
 trap finish EXIT
 
 REPO_DIR="${OPENPI_REPO_DIR:-/public/hz_nas/suohang/code/openpi-sharpa-single-arm}"
-DATASET_DIR="${SHARPA_DATASET_DIR:-/public/hz_nas/suohang/data/sharpa_pick_0717_fix}"
+DATASET_DIR="${SHARPA_DATASET_DIR:-/public/hz_nas/suohang/data/eco65_sharpa_skillv1_0722_openpi_lowres}"
 BASE_PARAMS_DIR="${PI05_BASE_PARAMS_DIR:-/public/hz_nas/suohang/model/openpi-assets/checkpoints/pi05_base/params}"
 ASSETS_BASE_DIR="${OPENPI_ASSETS_BASE_DIR:-${REPO_DIR}/assets}"
 CHECKPOINT_BASE_DIR="${OPENPI_CHECKPOINT_BASE_DIR:-${REPO_DIR}/checkpoints}"
 CHECKPOINT_UPLOAD_MOUNT="${OPENPI_CHECKPOINT_UPLOAD_MOUNT:-/public/hz_oss}"
 CHECKPOINT_UPLOAD_ROOT="${OPENPI_CHECKPOINT_UPLOAD_ROOT:-${CHECKPOINT_UPLOAD_MOUNT}/suohang/ckpt}"
 UPLOAD_CHECKPOINTS="${UPLOAD_CHECKPOINTS:-1}"
-# 默认实验名显式携带 H50，防止误续训早期 H16 实验。
-EXP_NAME="${SHARPA_EXP_NAME:-pi05_sharpa_single_arm_h50_v1}"
+# 默认参数与服务器最近一次 skillv1 训练保持一致；均可通过环境变量覆盖。
+EXP_NAME="${SHARPA_EXP_NAME:-pi05_sharpa_single_arm_h50_skillv1_v1}"
+NUM_TRAIN_STEPS="${SHARPA_NUM_TRAIN_STEPS:-60000}"
+NUM_WORKERS="${SHARPA_NUM_WORKERS:-16}"
+BATCH_SIZE="${SHARPA_BATCH_SIZE:-32}"
+FSDP_DEVICES="${SHARPA_FSDP_DEVICES:-8}"
+SAVE_INTERVAL="${SHARPA_SAVE_INTERVAL:-10000}"
+KEEP_PERIOD="${SHARPA_KEEP_PERIOD:-10000}"
+FFMPEG_LIB_DIR="${OPENPI_FFMPEG_LIB_DIR:-/root/miniconda3/envs/openpi/lib}"
 RUN_MODE="${1:-resume}"
 RUN_TRAINING=1
 
@@ -72,6 +88,13 @@ case "${UPLOAD_CHECKPOINTS}" in
         exit 2
         ;;
 esac
+
+for integer_var in NUM_TRAIN_STEPS NUM_WORKERS BATCH_SIZE FSDP_DEVICES SAVE_INTERVAL KEEP_PERIOD; do
+    if [[ ! "${!integer_var}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "${integer_var} 必须是正整数，当前值为：${!integer_var}" >&2
+        exit 2
+    fi
+done
 
 if [[ "${RUN_MODE}" == "upload-only" && "${UPLOAD_CHECKPOINTS}" != "1" ]]; then
     echo "upload-only 模式要求 UPLOAD_CHECKPOINTS=1。" >&2
@@ -196,11 +219,20 @@ fi
 
 export HF_LEROBOT_HOME="${HF_LEROBOT_HOME:-/public/hz_nas/suohang/data}"
 export OPENPI_DATA_HOME="${OPENPI_DATA_HOME:-/public/hz_nas/suohang/model}"
-export WANDB_MODE="${WANDB_MODE:-offline}"
+export WANDB_MODE="${WANDB_MODE:-online}"
 export WANDB_DIR="${WANDB_DIR:-${REPO_DIR}/wandb}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 export XLA_PYTHON_CLIENT_MEM_FRACTION="${XLA_PYTHON_CLIENT_MEM_FRACTION:-0.9}"
 export PYTHONUNBUFFERED=1
+# 服务器通过 Conda 环境提供 torchcodec 所需的 FFmpeg 动态库；其他机器
+# 可以设置 OPENPI_FFMPEG_LIB_DIR，已有系统 FFmpeg 时也可将其设为空字符串。
+if [[ -n "${FFMPEG_LIB_DIR}" ]]; then
+    if [[ -d "${FFMPEG_LIB_DIR}" ]]; then
+        export LD_LIBRARY_PATH="${FFMPEG_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+    else
+        echo "警告：FFmpeg 动态库目录不存在，将继续使用系统库：${FFMPEG_LIB_DIR}" >&2
+    fi
+fi
 
 if [[ "${RUN_TRAINING}" == "1" ]]; then
     mkdir -p "${CHECKPOINT_BASE_DIR}" "${WANDB_DIR}"
@@ -214,17 +246,19 @@ TRAIN_ARGS=(
     "--weight-loader.params-path=${BASE_PARAMS_DIR}"
     "--assets-base-dir=${ASSETS_BASE_DIR}"
     "--checkpoint-base-dir=${CHECKPOINT_BASE_DIR}"
-    --batch-size=32
-    --fsdp-devices=8
-    --num-train-steps=30000
-    --num-workers=8
-    --save-interval=10000
-    --keep-period=10000
+    "--batch-size=${BATCH_SIZE}"
+    "--fsdp-devices=${FSDP_DEVICES}"
+    "--num-train-steps=${NUM_TRAIN_STEPS}"
+    "--num-workers=${NUM_WORKERS}"
+    "--save-interval=${SAVE_INTERVAL}"
+    "--keep-period=${KEEP_PERIOD}"
     "${RUN_MODE_ARGS[@]}"
 )
 
 if [[ "${RUN_TRAINING}" == "1" ]]; then
     echo "===== [$(date '+%F %T')] start mode=${RUN_MODE} exp=${EXP_NAME} ====="
+    echo "dataset=${DATASET_DIR}"
+    echo "steps=${NUM_TRAIN_STEPS} batch=${BATCH_SIZE} workers=${NUM_WORKERS} fsdp_devices=${FSDP_DEVICES}"
     uv run "${TRAIN_ARGS[@]}"
 fi
 

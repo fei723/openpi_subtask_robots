@@ -63,6 +63,14 @@ def test_sharpa_policy_metadata_matches_unified_32d_output_schema():
 
     assert metadata is not None
     assert train_config.model.action_dim == sharpa_policy.ACTION_DIM
+    assert train_config.model.action_horizon == 50
+    assert train_config.data.repo_id.endswith("eco65_sharpa_skillv1_0722_openpi_lowres")
+    assert train_config.num_train_steps == 60_000
+    assert train_config.batch_size == 32
+    assert train_config.num_workers == 16
+    assert train_config.fsdp_devices == 8
+    assert train_config.save_interval == 10_000
+    assert train_config.keep_period == 10_000
     assert metadata["output_schema_version"] == 1
     assert metadata["state_dim"] == sharpa_policy.STATE_DIM
     assert metadata["action_dim"] == sharpa_policy.ACTION_DIM

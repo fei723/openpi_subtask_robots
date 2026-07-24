@@ -1,11 +1,15 @@
-"""Compute normalization statistics for a config.
+"""Compute normalization statistics for a config without decoding videos by default.
 
-This script is used to compute the normalization statistics for a given config. It
-will compute the mean and standard deviation of the data in the dataset and save it
-to the config assets directory.
+Normalization only consumes state and actions.  LeRobot video decoding is therefore
+replaced with small zero-image placeholders unless ``--decode-videos`` is passed.
+The placeholders keep robot-specific transforms working without paying the cost of
+decoding every frame.
 """
 
+import dataclasses
+
 import numpy as np
+import torch
 import tqdm
 import tyro
 
@@ -14,6 +18,43 @@ import openpi.shared.normalize as normalize
 import openpi.training.config as _config
 import openpi.training.data_loader as _data_loader
 import openpi.transforms as transforms
+
+
+def _enable_legacy_lerobot_feature_compatibility() -> None:
+    """Accept datasets metadata that used the old ``List`` feature name."""
+
+    try:
+        import datasets.features.features as features
+    except (ImportError, AttributeError):
+        return
+
+    generate_from_dict = features.generate_from_dict
+
+    def generate_from_dict_compat(obj):
+        if isinstance(obj, dict) and obj.get("_type") == "List":
+            obj = {**obj, "_type": "Sequence"}
+        return generate_from_dict(obj)
+
+    features.generate_from_dict = generate_from_dict_compat
+
+
+def _disable_lerobot_video_decoding() -> None:
+    """Replace LeRobot's private video query with transform-compatible placeholders."""
+
+    from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
+
+    def fake_query_videos(self, query_timestamps, ep_idx):
+        del ep_idx
+        images = {}
+        for key, timestamps in query_timestamps.items():
+            count = len(timestamps) if hasattr(timestamps, "__len__") else 1
+            shape = (3, 32, 32) if count == 1 else (count, 3, 32, 32)
+            images[key] = torch.zeros(shape, dtype=torch.uint8)
+        return images
+
+    # LeRobot currently has no public hook for replacing video loading. Keep
+    # this compatibility shim isolated to the short-lived statistics process.
+    LeRobotDataset._query_videos = fake_query_videos  # noqa: SLF001
 
 
 class RemoveStrings(transforms.DataTransformFn):
@@ -86,17 +127,34 @@ def create_rlds_dataloader(
     return data_loader, num_batches
 
 
-def main(config_name: str, max_frames: int | None = None):
+def main(
+    config_name: str,
+    *,
+    max_frames: int | None = None,
+    num_workers: int | None = None,
+    repo_id: str | None = None,
+    decode_videos: bool = False,
+):
     config = _config.get_config(config_name)
-    data_config = config.data.create(config.assets_dirs, config.model)
+    data_factory = config.data if repo_id is None else dataclasses.replace(config.data, repo_id=repo_id)
+    data_config = data_factory.create(config.assets_dirs, config.model)
+    num_workers = config.num_workers if num_workers is None else num_workers
+    if num_workers < 0:
+        raise ValueError(f"num_workers must be non-negative, got {num_workers}.")
 
     if data_config.rlds_data_dir is not None:
         data_loader, num_batches = create_rlds_dataloader(
             data_config, config.model.action_horizon, config.batch_size, max_frames
         )
     else:
+        _enable_legacy_lerobot_feature_compatibility()
+        if decode_videos:
+            print("Video decoding enabled while computing normalization statistics.")
+        else:
+            print("Video decoding disabled; using 32x32 zero-image placeholders.")
+            _disable_lerobot_video_decoding()
         data_loader, num_batches = create_torch_dataloader(
-            data_config, config.model.action_horizon, config.batch_size, config.model, config.num_workers, max_frames
+            data_config, config.model.action_horizon, config.batch_size, config.model, num_workers, max_frames
         )
 
     keys = ["state", "actions"]
