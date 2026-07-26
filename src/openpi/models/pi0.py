@@ -16,6 +16,35 @@ from openpi.shared import array_typing as at
 logger = logging.getLogger("openpi")
 
 
+def reduce_action_loss(
+    squared_error: at.Float[at.Array, "*b ah ad"],
+    target_actions: _model.Actions,
+    *,
+    skill_action_loss_mask: bool,
+    skill_action_index: int,
+    skill_action_mask_start: int,
+    skill_action_mask_end: int,
+    skill_action_active_threshold: float,
+) -> at.Float[at.Array, "*b ah"]:
+    """Reduce per-dimension flow loss, optionally masking atomic-skill-owned actions.
+
+    The condition is evaluated independently for every action-horizon step
+    from the ground-truth skill target. This preserves supervision across
+    chunks that cross skill entry or exit boundaries. The loss is divided by
+    the number of active dimensions so every timestep keeps comparable weight.
+    """
+
+    if not skill_action_loss_mask:
+        return jnp.mean(squared_error, axis=-1)
+
+    skill_active = target_actions[..., skill_action_index] > skill_action_active_threshold
+    action_indices = jnp.arange(squared_error.shape[-1])
+    controlled_dimensions = (action_indices >= skill_action_mask_start) & (action_indices < skill_action_mask_end)
+    weights = jnp.logical_not(skill_active[..., None] & controlled_dimensions)
+    weights = weights.astype(squared_error.dtype)
+    return jnp.sum(squared_error * weights, axis=-1) / jnp.maximum(jnp.sum(weights, axis=-1), 1.0)
+
+
 def make_attn_mask(input_mask, mask_ar):
     """Adapted from big_vision.
 
@@ -67,6 +96,11 @@ class Pi0(_model.BaseModel):
     def __init__(self, config: pi0_config.Pi0Config, rngs: nnx.Rngs):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.pi05 = config.pi05
+        self.skill_action_loss_mask = config.skill_action_loss_mask
+        self.skill_action_index = config.skill_action_index
+        self.skill_action_mask_start = config.skill_action_mask_start
+        self.skill_action_mask_end = config.skill_action_mask_end
+        self.skill_action_active_threshold = config.skill_action_active_threshold
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
         # TODO: rewrite gemma in NNX. For now, use bridge.
@@ -211,7 +245,15 @@ class Pi0(_model.BaseModel):
         )
         v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
-        return jnp.mean(jnp.square(v_t - u_t), axis=-1)
+        return reduce_action_loss(
+            jnp.square(v_t - u_t),
+            actions,
+            skill_action_loss_mask=self.skill_action_loss_mask,
+            skill_action_index=self.skill_action_index,
+            skill_action_mask_start=self.skill_action_mask_start,
+            skill_action_mask_end=self.skill_action_mask_end,
+            skill_action_active_threshold=self.skill_action_active_threshold,
+        )
 
     @override
     def sample_actions(

@@ -26,6 +26,7 @@
 #   SHARPA_NUM_WORKERS=16
 #   SHARPA_BATCH_SIZE=32
 #   SHARPA_FSDP_DEVICES=8
+#   SHARPA_SKILL_ACTION_LOSS_MASK=1  # 1=开启（默认），0=关闭对照
 #   OPENPI_FFMPEG_LIB_DIR=/path/to/ffmpeg/lib
 #   UV_PROJECT_ENVIRONMENT=/path/to/machine-local/venv
 
@@ -55,6 +56,8 @@ BATCH_SIZE="${SHARPA_BATCH_SIZE:-32}"
 FSDP_DEVICES="${SHARPA_FSDP_DEVICES:-8}"
 SAVE_INTERVAL="${SHARPA_SAVE_INTERVAL:-10000}"
 KEEP_PERIOD="${SHARPA_KEEP_PERIOD:-10000}"
+# skill=1 时只屏蔽由原子技能接管的 22D 手关节 loss，EE 与 skill 仍监督。
+SKILL_ACTION_LOSS_MASK="${SHARPA_SKILL_ACTION_LOSS_MASK:-1}"
 FFMPEG_LIB_DIR="${OPENPI_FFMPEG_LIB_DIR:-/root/miniconda3/envs/openpi/lib}"
 # 代码位于共享 NAS，但 Python 环境必须由每台机器独立维护。
 export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-${HOME}/.local/share/openpi-venvs/openpi-sharpa-single-arm}"
@@ -89,6 +92,14 @@ case "${UPLOAD_CHECKPOINTS}" in
     0 | 1) ;;
     *)
         echo "UPLOAD_CHECKPOINTS 只能设为 0 或 1，当前值为：${UPLOAD_CHECKPOINTS}" >&2
+        exit 2
+        ;;
+esac
+
+case "${SKILL_ACTION_LOSS_MASK}" in
+    0 | 1) ;;
+    *)
+        echo "SHARPA_SKILL_ACTION_LOSS_MASK 只能设为 0 或 1，当前值为：${SKILL_ACTION_LOSS_MASK}" >&2
         exit 2
         ;;
 esac
@@ -258,11 +269,17 @@ TRAIN_ARGS=(
     "--keep-period=${KEEP_PERIOD}"
     "${RUN_MODE_ARGS[@]}"
 )
+if [[ "${SKILL_ACTION_LOSS_MASK}" == "1" ]]; then
+    TRAIN_ARGS+=("--model.skill-action-loss-mask")
+else
+    TRAIN_ARGS+=("--model.no-skill-action-loss-mask")
+fi
 
 if [[ "${RUN_TRAINING}" == "1" ]]; then
     echo "===== [$(date '+%F %T')] start mode=${RUN_MODE} exp=${EXP_NAME} ====="
     echo "dataset=${DATASET_DIR}"
     echo "steps=${NUM_TRAIN_STEPS} batch=${BATCH_SIZE} workers=${NUM_WORKERS} fsdp_devices=${FSDP_DEVICES}"
+    echo "skill_action_loss_mask=${SKILL_ACTION_LOSS_MASK} (mask action[9:31] when target skill is active)"
     uv run "${TRAIN_ARGS[@]}"
 fi
 

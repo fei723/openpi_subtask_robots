@@ -40,6 +40,36 @@ nohup bash training_sh/start_sharpa_pi05.sh \
 代码可以位于共享 NAS，但每台机器必须使用自己的 `UV_PROJECT_ENVIRONMENT`；
 不能共享 `.venv`。数据路径、实验名、训练步数、worker 数等均可通过启动脚本顶部列出的环境变量覆盖。
 
+### Skill action loss mask 对照实验
+
+Sharpa 配置默认开启逐时间步、逐维度的 skill loss mask。对 action horizon
+中的每个 GT action 独立判断 skill：当归一化后的目标 skill 大于 0
+（原始标签为 1）时，仅屏蔽原子技能接管的 22D 手关节
+`action[9:31]`；9D EE `action[0:9]` 和 skill `action[31]` 始终参与
+flow-matching loss。mask 后按未屏蔽维度数重新取均值，因此每个 timestep
+与无 mask 训练保持可比权重。
+
+启动 mask 实验（默认）：
+
+```bash
+SHARPA_SKILL_ACTION_LOSS_MASK=1 \
+SHARPA_EXP_NAME=pi05_sharpa_h50_skill_mask_v1 \
+bash training_sh/start_sharpa_pi05.sh fresh
+```
+
+启动无 mask 对照实验：
+
+```bash
+SHARPA_SKILL_ACTION_LOSS_MASK=0 \
+SHARPA_EXP_NAME=pi05_sharpa_h50_no_skill_mask_v1 \
+bash training_sh/start_sharpa_pi05.sh fresh
+```
+
+两个实验必须使用不同的 `SHARPA_EXP_NAME`，并保持数据集、初始化权重、
+随机种子、batch size、训练步数和其他超参数完全一致。也可以绕过启动脚本，
+分别向 `scripts/train.py` 传入 `--model.skill-action-loss-mask` 或
+`--model.no-skill-action-loss-mask`。
+
 ## PI0.5 真机 Client
 
 真机侧只有两个生产文件：

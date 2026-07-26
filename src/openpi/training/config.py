@@ -840,6 +840,12 @@ _CONFIGS = [
             action_dim=32,
             # 与 Sharpa skillv1 训练和真机部署统一使用 H=50。
             action_horizon=50,
+            # 原子技能激活时由其接管 22D 灵巧手; PI0.5 继续监督
+            # 9D EE 与 skill 通道。可用 CLI 关闭, 开展无 mask 对照实验。
+            skill_action_loss_mask=True,
+            skill_action_index=sharpa_policy.SKILL_INDEX,
+            skill_action_mask_start=9,
+            skill_action_mask_end=sharpa_policy.SKILL_INDEX,
         ),
         data=LeRobotSharpaDataConfig(
             # 服务器实际训练使用的低分辨率 skillv1 数据; 启动脚本仍可通过
@@ -867,6 +873,9 @@ _CONFIGS = [
             "skill_score_range": [0.0, 1.0],
             "action_semantics": "absolute_ee_pose_absolute_hand_joints_skill_score",
             "rotation_6d_convention": "column_pair",
+            "skill_action_loss_mask_default": True,
+            "skill_action_loss_mask_range": [9, sharpa_policy.SKILL_INDEX],
+            "skill_action_loss_mask_condition": "normalized_target_skill_score>0",
         },
     ),
     #

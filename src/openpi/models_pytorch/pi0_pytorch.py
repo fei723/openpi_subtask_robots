@@ -11,6 +11,28 @@ from openpi.models_pytorch.gemma_pytorch import PaliGemmaWithExpertModel
 import openpi.models_pytorch.preprocessing_pytorch as _preprocessing
 
 
+def apply_action_loss_mask(squared_error: Tensor, target_actions: Tensor, config) -> Tensor:
+    """Apply the PI0 atomic-skill action mask while preserving loss tensor shape.
+
+    Active dimensions are rescaled so the trainer's final mean is equivalent
+    to averaging only over unmasked dimensions, matching the JAX path.
+    """
+
+    if not config.skill_action_loss_mask:
+        return squared_error
+
+    skill_active = target_actions[..., config.skill_action_index] > config.skill_action_active_threshold
+    action_indices = torch.arange(squared_error.shape[-1], device=squared_error.device)
+    controlled_dimensions = (action_indices >= config.skill_action_mask_start) & (
+        action_indices < config.skill_action_mask_end
+    )
+    weights = ~(skill_active[..., None] & controlled_dimensions)
+    weights = weights.to(dtype=squared_error.dtype)
+    active_dimensions = weights.sum(dim=-1, keepdim=True).clamp_min(1.0)
+    scale = squared_error.shape[-1] / active_dimensions
+    return squared_error * weights * scale
+
+
 def get_safe_dtype(target_dtype, device_type):
     """Get a safe dtype for the given device type."""
     if device_type == "cpu":
@@ -371,7 +393,8 @@ class PI0Pytorch(nn.Module):
 
         v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
 
-        return F.mse_loss(u_t, v_t, reduction="none")
+        squared_error = F.mse_loss(u_t, v_t, reduction="none")
+        return apply_action_loss_mask(squared_error, actions, self.config)
 
     @torch.no_grad()
     def sample_actions(self, device, observation, noise=None, num_steps=10) -> Tensor:
