@@ -1,4 +1,4 @@
-# Sharpa PI0.5 123
+# Sharpa PI0.5
 
 ## 训练与归一化统计
 
