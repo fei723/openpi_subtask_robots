@@ -58,13 +58,26 @@ def test_sharpa_fixed_quantiles_skip_rot6d_normalization():
 
 
 def test_sharpa_policy_metadata_matches_unified_32d_output_schema():
-    train_config = config.get_config("pi05_sharpa_single_arm")
+    legacy_config = config.get_config("pi05_sharpa_single_arm")
+    train_config = config.get_config("pi05_sharpa_single_arm_train100")
     metadata = train_config.policy_metadata
 
+    assert legacy_config.data.repo_id == (
+        "/public/hz_oss/suohang/data/eco65_sharpa_skillv1_0722_openpi_lowres"
+    )
+    assert legacy_config.data.assets.asset_id == "sharpa_single_arm"
     assert metadata is not None
     assert train_config.model.action_dim == sharpa_policy.ACTION_DIM
     assert train_config.model.action_horizon == 50
-    assert train_config.data.repo_id.endswith("eco65_sharpa_skillv1_0722_openpi_lowres")
+    assert train_config.data.repo_id == (
+        "/public/hz_oss/suohang/data/eco65_sharpa_skillv1_0722_0724_6d_lowres_train100"
+    )
+    assert train_config.data.assets.asset_id == "sharpa_single_arm_train100"
+    assert train_config.weight_loader.params_path == (
+        "/public/hz_oss/suohang/model/openpi-assets/checkpoints/pi05_base/params"
+    )
+    assert train_config.assets_base_dir == "./assets"
+    assert train_config.checkpoint_base_dir == "/root/ckpt"
     assert train_config.num_train_steps == 60_000
     assert train_config.batch_size == 32
     assert train_config.num_workers == 16

@@ -2,43 +2,73 @@
 
 ## 训练与归一化统计
 
-默认配置与服务器最近一次 skillv1 训练保持一致：
+默认配置使用正式 train100 数据：
 
-- 数据：`eco65_sharpa_skillv1_0722_openpi_lowres`
+- 数据：`/public/hz_oss/suohang/data/eco65_sharpa_skillv1_0722_0724_6d_lowres_train100`
 - 模型：PI0.5，32D action，action horizon 50
 - 训练：8 卡 FSDP、batch size 32、16 workers、60000 steps
 - checkpoint：每 10000 step 保存并保留
 - W&B：online
 
+服务器和本地共用双向同步的工程；服务器代码目录是
+`/public/hz_oss/suohang/code/openpi-sharpa-single-arm`，本地对应
+`/mnt/nas/suohang/code/openpi-sharpa-single-arm`。只有虚拟环境、
+基础权重缓存、训练中的 checkpoint 和 W&B 临时文件放在服务器本地
+`${HOME}/.local/share/openpi-venvs/openpi-sharpa-single-arm`、
+`/root/openpi_cache`、`/root/ckpt` 和 `/root/wandb`。旧 NAS 挂载目录
+已经废弃，不能再用于训练。
+
 归一化统计只使用 state 和 action。正式脚本默认以 32×32 零图像占位，
 不解码视频；需要排查视频链路时才显式增加 `--decode-videos`：
 
 ```bash
+cd /public/hz_oss/suohang/code/openpi-sharpa-single-arm
+
 uv run scripts/compute_norm_stats.py \
-  --config-name pi05_sharpa_single_arm \
+  --config-name pi05_sharpa_single_arm_train100 \
   --num-workers 16
 
 # 临时覆盖数据集，或显式启用视频解码
 uv run scripts/compute_norm_stats.py \
-  --config-name pi05_sharpa_single_arm \
+  --config-name pi05_sharpa_single_arm_train100 \
   --repo-id /path/to/lerobot_dataset \
   --num-workers 16 \
   --decode-videos
 ```
 
-服务器默认以 resume 模式启动最新的
-`pi05_sharpa_single_arm_h50_skillv1_v1` 实验：
+统计文件会写到
+`/public/hz_oss/suohang/code/openpi-sharpa-single-arm/assets/pi05_sharpa_single_arm_train100/sharpa_single_arm_train100/norm_stats.json`；
+本地双向同步路径是
+`/mnt/nas/suohang/code/openpi-sharpa-single-arm/assets/pi05_sharpa_single_arm_train100/sharpa_single_arm_train100/norm_stats.json`。
+train100 必须使用这个独立 asset ID，不能复用旧数据对应的
+`sharpa_single_arm/norm_stats.json`。启动脚本会计算 SHA256，并拒绝已确认
+不匹配 train100 的旧统计文件。
+
+首次训练前，把基础权重从 OSS 持久化目录复制到本机缓存：
 
 ```bash
+mkdir -p /root/openpi_cache/openpi-assets/checkpoints/pi05_base
+cp -rL --no-preserve=ownership,mode \
+  /public/hz_oss/suohang/model/openpi-assets/checkpoints/pi05_base/. \
+  /root/openpi_cache/openpi-assets/checkpoints/pi05_base/
+```
+
+服务器默认以 resume 模式启动
+`pi05_sharpa_skill_mask_train100_normv2` 实验：
+
+```bash
+cd /public/hz_oss/suohang/code/openpi-sharpa-single-arm
 export UV_PROJECT_ENVIRONMENT="${HOME}/.local/share/openpi-venvs/openpi-sharpa-single-arm"
 GIT_LFS_SKIP_SMUDGE=1 uv sync
 
 nohup bash training_sh/start_sharpa_pi05.sh \
-  > training_sh/log_sharpa_pi05_h50_skillv1.log 2>&1 &
+  > /root/pi05_sharpa_skill_mask_train100_normv2.log 2>&1 &
 ```
 
-代码可以位于共享 NAS，但每台机器必须使用自己的 `UV_PROJECT_ENVIRONMENT`；
-不能共享 `.venv`。数据路径、实验名、训练步数、worker 数等均可通过启动脚本顶部列出的环境变量覆盖。
+脚本从自身位置推导仓库目录，不再硬编码代码路径。训练完成后先从
+`/root/ckpt` 直接复制到 `/public/hz_oss/suohang/ckpt`，再逐文件回读并
+校验 SHA256；只有校验通过才写入 `.openpi-sync-complete`。数据路径、
+实验名、训练步数、worker 数等均可通过脚本顶部列出的环境变量覆盖。
 
 ### Skill action loss mask 对照实验
 
@@ -53,7 +83,7 @@ flow-matching loss。mask 后按未屏蔽维度数重新取均值，因此每个
 
 ```bash
 SHARPA_SKILL_ACTION_LOSS_MASK=1 \
-SHARPA_EXP_NAME=pi05_sharpa_h50_skill_mask_v1 \
+SHARPA_EXP_NAME=pi05_sharpa_skill_mask_train100_normv2 \
 bash training_sh/start_sharpa_pi05.sh fresh
 ```
 
@@ -61,7 +91,7 @@ bash training_sh/start_sharpa_pi05.sh fresh
 
 ```bash
 SHARPA_SKILL_ACTION_LOSS_MASK=0 \
-SHARPA_EXP_NAME=pi05_sharpa_h50_no_skill_mask_v1 \
+SHARPA_EXP_NAME=pi05_sharpa_no_skill_mask_train100_normv2 \
 bash training_sh/start_sharpa_pi05.sh fresh
 ```
 
@@ -148,13 +178,14 @@ uv run pytest -q examples/sharpa/real_client_test.py
 先用基础 PI0.5 权重做两个 chunk 的接口 smoke test：
 
 ```bash
-cd /public/hz_nas/suohang/code/openpi-sharpa-single-arm
+cd /public/hz_oss/suohang/code/openpi-sharpa-single-arm
 
 CUDA_VISIBLE_DEVICES=0 \
 XLA_PYTHON_CLIENT_PREALLOCATE=false \
 uv run examples/sharpa/evaluate_open_loop.py \
-  --checkpoint-dir /public/hz_nas/suohang/model/openpi-assets/checkpoints/pi05_base \
-  --dataset-dir /public/hz_nas/suohang/data/eco65_sharpa_skillv1_0722_openpi_lowres \
+  --config-name pi05_sharpa_single_arm_train100 \
+  --checkpoint-dir /root/openpi_cache/openpi-assets/checkpoints/pi05_base \
+  --dataset-dir /public/hz_oss/suohang/data/eco65_sharpa_skillv1_0722_0724_6d_lowres_train100 \
   --action-horizon 50 \
   --episode-indices 0 \
   --max-chunks 2 \
@@ -162,7 +193,7 @@ uv run examples/sharpa/evaluate_open_loop.py \
   --output-dir open_loop_eval/pi05_base_smoke
 ```
 
-smoke test 只验证接口和前两个 chunk，不生成容易误解的残缺 episode 曲线。正式验证不传 `--max-chunks`；不指定 `--episode-indices` 时，脚本默认完整评估前两个 episode，并把它们拼接到同一张时序图。`--checkpoint-dir` 必须指向包含 `params/` 的根目录，不能直接指向 `params/`。基础权重不含 Sharpa 归一化资产，脚本会回退到仓库内的 `assets/pi05_sharpa_single_arm/sharpa_single_arm/norm_stats.json`。
+smoke test 只验证接口和前两个 chunk，不生成容易误解的残缺 episode 曲线。正式验证不传 `--max-chunks`；不指定 `--episode-indices` 时，脚本默认完整评估前两个 episode，并把它们拼接到同一张时序图。`--checkpoint-dir` 必须指向包含 `params/` 的根目录，不能直接指向 `params/`。基础权重不含 Sharpa 归一化资产，train100 配置会回退到共享工程的 `assets/pi05_sharpa_single_arm_train100/sharpa_single_arm_train100/norm_stats.json`。
 
 另一台机器验证时，`--dataset-dir` 必须指向包含完整 Parquet 和视频文件的
 lowres 数据集副本：
@@ -171,8 +202,9 @@ lowres 数据集副本：
 CUDA_VISIBLE_DEVICES=0 \
 XLA_PYTHON_CLIENT_PREALLOCATE=false \
 uv run examples/sharpa/evaluate_open_loop.py \
+  --config-name pi05_sharpa_single_arm_train100 \
   --checkpoint-dir /mnt/nas/suohang/model/openpi-assets/checkpoints/pi05_base \
-  --dataset-dir /path/to/eco65_sharpa_skillv1_0722_openpi_lowres \
+  --dataset-dir /mnt/nas/suohang/data/eco65_sharpa_skillv1_0722_0724_6d_lowres_train100 \
   --action-horizon 50 \
   --output-dir open_loop_eval/pi05_base_nas_ep0_ep1
 ```
@@ -183,8 +215,9 @@ uv run examples/sharpa/evaluate_open_loop.py \
 CUDA_VISIBLE_DEVICES=0 \
 XLA_PYTHON_CLIENT_PREALLOCATE=false \
 uv run examples/sharpa/evaluate_open_loop.py \
-  --checkpoint-dir /public/hz_oss/suohang/ckpt/pi05_sharpa_single_arm/pi05_sharpa_single_arm_h50_skillv1_v1/59999 \
-  --dataset-dir /public/hz_nas/suohang/data/eco65_sharpa_skillv1_0722_openpi_lowres \
+  --config-name pi05_sharpa_single_arm_train100 \
+  --checkpoint-dir /public/hz_oss/suohang/ckpt/pi05_sharpa_single_arm_train100/pi05_sharpa_skill_mask_train100_normv2/59999 \
+  --dataset-dir /public/hz_oss/suohang/data/eco65_sharpa_skillv1_0722_0724_6d_lowres_train100 \
   --action-horizon 50 \
   --episode-indices 0 1 \
   --output-dir open_loop_eval/pi05_sharpa_10000

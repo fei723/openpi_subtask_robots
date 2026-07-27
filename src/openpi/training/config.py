@@ -848,15 +848,62 @@ _CONFIGS = [
             skill_action_mask_end=sharpa_policy.SKILL_INDEX,
         ),
         data=LeRobotSharpaDataConfig(
-            # 服务器实际训练使用的低分辨率 skillv1 数据; 启动脚本仍可通过
-            # --data.repo-id 覆盖, 避免迁移机器时修改代码。
-            repo_id="/public/hz_nas/suohang/data/eco65_sharpa_skillv1_0722_openpi_lowres",
+            # 保留旧 50-episode checkpoint 的配置与 asset ID，确保现有
+            # 真机推理仍从 checkpoint/assets/sharpa_single_arm 加载统计量。
+            repo_id="/public/hz_oss/suohang/data/eco65_sharpa_skillv1_0722_openpi_lowres",
             assets=AssetsConfig(asset_id="sharpa_single_arm"),
             base_config=DataConfig(prompt_from_task=True),
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader(
-            "/public/hz_nas/suohang/model/openpi-assets/checkpoints/pi05_base/params"
+            "/public/hz_oss/suohang/model/openpi-assets/checkpoints/pi05_base/params"
         ),
+        num_train_steps=60_000,
+        batch_size=32,
+        num_workers=16,
+        save_interval=10_000,
+        keep_period=10_000,
+        fsdp_devices=8,
+        policy_metadata={
+            "output_schema_version": 1,
+            "state_dim": sharpa_policy.STATE_DIM,
+            "action_dim": sharpa_policy.ACTION_DIM,
+            "controller_action_dim": sharpa_policy.PHYSICAL_ACTION_DIM,
+            "skill_index": sharpa_policy.SKILL_INDEX,
+            "skill_embedded_in_actions": True,
+            "skill_score_range": [0.0, 1.0],
+            "action_semantics": "absolute_ee_pose_absolute_hand_joints_skill_score",
+            "rotation_6d_convention": "column_pair",
+            "skill_action_loss_mask_default": True,
+            "skill_action_loss_mask_range": [9, sharpa_policy.SKILL_INDEX],
+            "skill_action_loss_mask_condition": "normalized_target_skill_score>0",
+        },
+    ),
+    #
+    # 正式 train100 训练配置。使用独立 asset ID，禁止复用旧 50 集
+    # 或更早数据集的 norm stats。
+    #
+    TrainConfig(
+        name="pi05_sharpa_single_arm_train100",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=50,
+            skill_action_loss_mask=True,
+            skill_action_index=sharpa_policy.SKILL_INDEX,
+            skill_action_mask_start=9,
+            skill_action_mask_end=sharpa_policy.SKILL_INDEX,
+        ),
+        data=LeRobotSharpaDataConfig(
+            repo_id="/public/hz_oss/suohang/data/eco65_sharpa_skillv1_0722_0724_6d_lowres_train100",
+            assets=AssetsConfig(asset_id="sharpa_single_arm_train100"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/public/hz_oss/suohang/model/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        # norm stats 是小型、必须持久化的训练资产，保存在共享工程
+        # ./assets 下；只有 Orbax 训练中 checkpoint 固定写服务器本地盘。
+        checkpoint_base_dir="/root/ckpt",
         num_train_steps=60_000,
         batch_size=32,
         num_workers=16,
