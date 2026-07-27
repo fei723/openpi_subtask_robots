@@ -6,9 +6,7 @@
 #     > training_sh/log_sharpa_pi05.log 2>&1 &
 #
 # 一次性环境初始化：
-#   export UV_PROJECT_ENVIRONMENT="${HOME}/.local/share/openpi-venvs/openpi-sharpa-single-arm"
-#   GIT_LFS_SKIP_SMUDGE=1 uv sync
-#   GIT_LFS_SKIP_SMUDGE=1 uv pip install -e .
+#   bash training_sh/setup_sharpa_env.sh
 #   mkdir -p /root/openpi_cache/openpi-assets/checkpoints
 #   cp -rL --no-preserve=ownership,mode \
 #     /public/hz_oss/suohang/model/openpi-assets/checkpoints/pi05_base/. \
@@ -48,6 +46,9 @@ trap finish EXIT
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="${OPENPI_REPO_DIR:-$(cd -- "${SCRIPT_DIR}/.." && pwd)}"
+# shellcheck source=training_sh/sharpa_env.sh
+source "${SCRIPT_DIR}/sharpa_env.sh"
+configure_sharpa_uv_environment "${REPO_DIR}"
 PERSISTENT_ROOT="${SHARPA_PERSISTENT_ROOT:-/public/hz_oss/suohang}"
 OPENPI_CACHE_DIR="${OPENPI_CACHE_DIR:-/root/openpi_cache}"
 TRAIN_CONFIG="pi05_sharpa_single_arm_train100"
@@ -279,7 +280,6 @@ if [[ "${UPLOAD_CHECKPOINTS}" == "1" ]]; then
     prepare_checkpoint_upload
 fi
 
-export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-${HOME}/.local/share/openpi-venvs/openpi-sharpa-single-arm}"
 export HF_LEROBOT_HOME="${HF_LEROBOT_HOME:-/root/lerobot_cache}"
 export OPENPI_DATA_HOME="${OPENPI_DATA_HOME:-${OPENPI_CACHE_DIR}}"
 export WANDB_MODE="${WANDB_MODE:-online}"

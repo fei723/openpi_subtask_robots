@@ -24,15 +24,11 @@
 ```bash
 cd /public/hz_oss/suohang/code/openpi-sharpa-single-arm
 
-uv run scripts/compute_norm_stats.py \
-  --config-name pi05_sharpa_single_arm_train100 \
-  --num-workers 16
+bash training_sh/compute_sharpa_norm_stats.sh
 
 # 临时覆盖数据集，或显式启用视频解码
-uv run scripts/compute_norm_stats.py \
-  --config-name pi05_sharpa_single_arm_train100 \
+bash training_sh/compute_sharpa_norm_stats.sh \
   --repo-id /path/to/lerobot_dataset \
-  --num-workers 16 \
   --decode-videos
 ```
 
@@ -58,8 +54,7 @@ cp -rL --no-preserve=ownership,mode \
 
 ```bash
 cd /public/hz_oss/suohang/code/openpi-sharpa-single-arm
-export UV_PROJECT_ENVIRONMENT="${HOME}/.local/share/openpi-venvs/openpi-sharpa-single-arm"
-GIT_LFS_SKIP_SMUDGE=1 uv sync
+bash training_sh/setup_sharpa_env.sh
 
 nohup bash training_sh/start_sharpa_pi05.sh \
   > /root/pi05_sharpa_skill_mask_train100_normv2.log 2>&1 &
