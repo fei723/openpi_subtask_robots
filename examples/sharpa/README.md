@@ -190,6 +190,11 @@ uv run examples/sharpa/evaluate_open_loop.py \
 
 smoke test 只验证接口和前两个 chunk，不生成容易误解的残缺 episode 曲线。正式验证不传 `--max-chunks`；不指定 `--episode-indices` 时，脚本默认完整评估前两个 episode，并把它们拼接到同一张时序图。`--checkpoint-dir` 必须指向包含 `params/` 的根目录，不能直接指向 `params/`。基础权重不含 Sharpa 归一化资产，train100 配置会回退到共享工程的 `assets/pi05_sharpa_single_arm_train100/sharpa_single_arm_train100/norm_stats.json`。
 
+不传 `--output-dir` 时，评估结果自动写入
+`open_loop_eval/YYYYMMDD_HHMMSS_<experiment>_<step>/`；同一秒内重复启动会追加
+`_02`、`_03`，不会覆盖已有结果。只有需要固定目录名时才显式传
+`--output-dir`。
+
 另一台机器验证时，`--dataset-dir` 必须指向包含完整 Parquet 和视频文件的
 lowres 数据集副本：
 
@@ -233,3 +238,23 @@ uv run examples/sharpa/evaluate_open_loop.py \
 `raw_absolute_mse.overall_32d` 混合了米、Rot6D、手关节和 skill 等不同量纲，只适合作为固定数据定义下的 checkpoint 对比。分析训练拟合时应同时查看各分组指标、SO(3) 旋转角误差和 `postprocessed_normalized_local_mse`；后者使用部署端已经完成 Rot6D 投影和 skill clipping 的输出，并不等于训练时未经后处理的 flow-matching loss。另外，如果评估的 episode 已经参与训练，该结果应称为“训练集开环拟合 MSE”，并不代表泛化能力；严格的验证 MSE 需要预先留出的 episode 或独立数据集。
 
 JAX 推理会在所有可见 GPU 上复制模型，因此验证时只暴露一张空闲卡。若 8 张卡都正在训练，应等待训练释放显存或改用另一台有空闲 GPU 的机器，不要让验证进程与训练争抢显存。
+
+### 导出开环评估交付包
+
+`export_open_loop_bundle.py` 可以把开环脚本、推理所需的 `params + assets`、
+前若干个完整 LeRobot episode 和可选参考结果整理到同一目录。它不会包含约
+31 GB 的 `train_state`，因此交付包可用于推理和评估，但不能恢复优化器续训。
+
+```bash
+python examples/sharpa/export_open_loop_bundle.py \
+  --checkpoint-dir /path/to/experiment/59999 \
+  --dataset-dir /path/to/lerobot_dataset \
+  --output-dir /path/to/open_loop_release \
+  --num-episodes 2 \
+  --reference-results-dir /path/to/open_loop_eval_result
+```
+
+同一文件系统内临时整理时可以增加 `--hardlink-checkpoint`，避免额外占用一份
+权重空间；把交付目录复制到其他位置时仍会得到正常的完整文件。导出程序会生成
+`README.md`、相对路径启动脚本、内容清单和 `SHA256SUMS`。接收方应先运行
+`sha256sum -c SHA256SUMS`，再按交付包 README 指定的 Git revision 执行评估。

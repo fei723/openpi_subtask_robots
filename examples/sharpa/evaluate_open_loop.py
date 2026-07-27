@@ -88,7 +88,7 @@ class Args:
     """OpenPI training config used to construct the model and transforms."""
 
     output_dir: pathlib.Path | None = None
-    """Output directory. Defaults to open_loop_eval/<checkpoint directory name>."""
+    """Output directory. Defaults to a timestamped directory under open_loop_eval/."""
 
     norm_stats_dir: pathlib.Path | None = None
     """Optional directory (or JSON file) containing norm_stats.json."""
@@ -164,8 +164,22 @@ def _deterministic_noise(seed: int, episode_index: int, anchor: int, horizon: in
 def _resolve_output_dir(args: Args) -> pathlib.Path:
     if args.output_dir is not None:
         return args.output_dir.expanduser().resolve()
-    checkpoint_name = args.checkpoint_dir.expanduser().resolve().name
-    return (pathlib.Path("open_loop_eval") / checkpoint_name).resolve()
+
+    checkpoint_dir = args.checkpoint_dir.expanduser().resolve()
+    # Numeric step names such as "59999" are ambiguous by themselves, so keep
+    # the experiment name in the generated directory for direct indexing.
+    checkpoint_label = checkpoint_dir.name
+    if checkpoint_label.isdigit():
+        checkpoint_label = f"{checkpoint_dir.parent.name}_{checkpoint_label}"
+
+    timestamp = datetime.datetime.now().astimezone().strftime("%Y%m%d_%H%M%S")
+    output_root = pathlib.Path("open_loop_eval").resolve()
+    output_dir = output_root / f"{timestamp}_{checkpoint_label}"
+    collision_index = 2
+    while output_dir.exists():
+        output_dir = output_root / f"{timestamp}_{checkpoint_label}_{collision_index:02d}"
+        collision_index += 1
+    return output_dir
 
 
 def _load_evaluation_config(
