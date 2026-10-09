@@ -5,6 +5,7 @@ from collections.abc import Sequence
 import dataclasses
 import difflib
 import logging
+import os
 import pathlib
 from typing import Any, Literal, Protocol, TypeAlias
 
@@ -21,8 +22,10 @@ import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
 import openpi.policies.sharpa_policy as sharpa_policy
+import openpi.policies.tianji_sharpa_policy as tianji_sharpa_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
+import openpi.shared.tianji_sharpa as tianji_schema
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
 import openpi.training.misc.polaris_config as polaris_config
 import openpi.training.misc.roboarena_config as roboarena_config
@@ -425,6 +428,47 @@ class LeRobotSharpaDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class LeRobotTianjiSharpaDataConfig(DataConfigFactory):
+    """Processed LeRobot v2.1 mother data, 62D measured state/absolute target."""
+
+    default_prompt: str | None = None
+    action_sequence_keys: Sequence[str] = ("action",)
+    fixed_quantile_stats: Sequence[_normalize.FixedQuantileStat] = tuple(
+        _normalize.FixedQuantileStat(key, index, -1.0, 1.0)
+        for key in ("state", "actions")
+        for index in tianji_sharpa_policy.ROTATION_6D_INDICES
+    )
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        if model_config.model_type is not ModelType.PI05 or model_config.action_dim != 62:
+            raise ValueError("Tianji Sharpa requires PI0.5 with action_dim=62.")
+        if model_config.skill_action_loss_mask:
+            raise ValueError("The 62D bimanual interface has no atomic-skill channel.")
+        if self.repo_id and (pathlib.Path(self.repo_id) / "meta/info.json").exists():
+            tianji_schema.load_metadata(self.repo_id)
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=_transforms.Group(inputs=[_transforms.RepackTransform({
+                "observation/state": "observation.state",
+                "observation/image": "observation.images.head",
+                "observation/left_wrist_image": "observation.images.left_hand",
+                "observation/right_wrist_image": "observation.images.right_hand",
+                "actions": "action",
+                "prompt": "prompt",
+            })]),
+            data_transforms=_transforms.Group(
+                inputs=[tianji_sharpa_policy.TianjiSharpaInputs()],
+                outputs=[tianji_sharpa_policy.TianjiSharpaOutputs()],
+            ),
+            model_transforms=ModelTransformFactory(default_prompt=self.default_prompt)(model_config),
+            action_sequence_keys=self.action_sequence_keys,
+            fixed_quantile_stats=self.fixed_quantile_stats,
+            video_keys=("observation.images.head", "observation.images.left_hand", "observation.images.right_hand"),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class RLDSDroidDataConfig(DataConfigFactory):
     """
     Config for training on DROID, using RLDS data format (for efficient training on larger datasets).
@@ -627,6 +671,22 @@ class TrainConfig:
 
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
+    TrainConfig(
+        name="pi05_tianji_sharpa_bimanual",
+        model=pi0_config.Pi0Config(pi05=True, action_dim=62, action_horizon=50, max_token_len=512),
+        data=LeRobotTianjiSharpaDataConfig(
+            repo_id=os.environ.get("TIANJI_DATASET_DIR", "tianji_sharpa_bimanual"),
+            assets=AssetsConfig(asset_id="tianji_sharpa_bimanual"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.ActionDimCheckpointWeightLoader(
+            os.environ.get("OPENPI_PRETRAIN_PARAMS", "gs://openpi-assets/checkpoints/pi05_base/params")
+        ),
+        checkpoint_base_dir=os.environ.get(
+            "TIANJI_CHECKPOINT_DIR", str(pathlib.Path.home() / ".cache/openpi/tianji_sharpa/checkpoints")
+        ),
+        policy_metadata=tianji_sharpa_policy.POLICY_METADATA,
+    ),
     #
     # Inference Aloha configs.
     #

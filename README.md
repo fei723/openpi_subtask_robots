@@ -321,3 +321,58 @@ We will collect common issues and their solutions here. If you encounter an issu
 | Import errors when running examples       | Make sure you've installed all dependencies with `uv sync`. Some examples may have additional requirements listed in their READMEs.                    |
 | Action dimensions mismatch                | Verify your data processing transforms match the expected input/output dimensions of your robot. Check the action space definitions in your policy classes.                                  |
 | Diverging training loss                            | Check the `q01`, `q99`, and `std` values in `norm_stats.json` for your dataset. Certain dimensions that are rarely used can end up with very small `q01`, `q99`, or `std` values, leading to huge states and actions after normalization. You can manually adjust the norm stats as a workaround. |
+
+
+## Tianji + Sharpa bimanual adaptation
+
+The `feat/tianji-sharpa-bimanual` branch consumes processed LeRobot **v2.1** mother data. Each sample uses
+`[left xyz3, left column-pair Rot6D6, left hand22, right xyz3, right column-pair Rot6D6, right hand22]`.
+`observation.state` is measured absolute TCP/hand state; `action` is the recorded absolute commanded target.
+Positions use metres and joints use radians. Rot6D is `[R[:,0], R[:,1]]`. There is no atomic-skill channel.
+
+The draft capture inputs are `configs/tianji_sharpa/features.json` and `capture_contract.json`.
+The feature JSON is a writer input, not a substitute for generated `meta/info.json`. Use `build_features()`
+for tuple shapes, or convert JSON `shape` lists to tuples when calling the pinned v2.1 writer.
+Copy the completed contract into `DATASET_DIR/meta/capture_contract.json`.
+`observation.joints` preserves `[left arm7, left hand22, right arm7, right hand22]` measured joints.
+`action.joints` is optional and must contain actual joint commands when present.
+
+RGB views are `observation.images.head`, `.left_hand`, `.right_hand`.
+Derived deform videos are `.left_tactile` and `.right_tactile`, each five horizontal grayscale-RGB tiles,
+ordered thumb/index/middle/ring/pinky. `observation.tactile_force` is left30 then right30,
+with Fx/Fy/Fz/Mx/My/Mz per finger. Preserve raw bit depth, ranges, timestamps and validity separately;
+do not silently cast uncalibrated SDK output to the derived uint8 video representation.
+The example RGB shapes and 30 Hz grid are draft defaults. Confirm hardware models, SDK joint maps,
+base/TCP/camera calibration, command timing and tactile scaling/F6 units before formal capture.
+No Tianji URDF, inverse kinematics, redundancy policy or hardware SDK is fabricated in this change.
+Already processed TCP poses are required; raw 58D joint data is not accepted as EE62.
+
+Write capture files, conversion outputs and training checkpoints on a local filesystem, then upload
+finished artifacts to OSS. Virtual environments and caches also belong outside the OSS worktree.
+
+
+For OpenPI, `pi05_tianji_sharpa_bimanual` uses action_dim62, horizon50, three active RGB views and
+max_token_len512. Each wrist action is relative to its own measured TCP at the chunk start; output
+transforms return absolute 62D commands. Rot6D quantile ranges are fixed to [-1,1].
+The `ActionDimCheckpointWeightLoader` retains the PI0.5 backbone and freshly initializes only
+incompatible action input/output projection tensors; other missing or incompatible backbone tensors fail.
+Use the JAX trainer with the downloaded Orbax base checkpoint; this initialization path does not convert
+the base weights to PyTorch. Compute normalization from the training episodes only.
+
+```bash
+# Activate this project's independent uv environment first.
+export TIANJI_DATASET_DIR="${TRAIN_DATASET_DIR}"
+export OPENPI_PRETRAIN_PARAMS="${MODEL_ROOT}/openpi/pi05_base/params"
+export TIANJI_CHECKPOINT_DIR="${LOCAL_RUN_ROOT}/openpi"
+uv run --no-sync scripts/compute_norm_stats.py --config-name pi05_tianji_sharpa_bimanual
+uv run --no-sync scripts/train.py pi05_tianji_sharpa_bimanual --exp-name=tianji_trial
+# Serve a trained checkpoint, not the incompatible original 32D base checkpoint:
+uv run --no-sync scripts/serve_policy.py policy:checkpoint \
+  --policy.config=pi05_tianji_sharpa_bimanual --policy.dir="${TRAINED_CHECKPOINT}"
+```
+
+Regression: `python -m pytest src/openpi/policies/tianji_sharpa_policy_test.py src/openpi/policies/sharpa_policy_test.py`.
+Validation includes two independently rotated TCP anchors, three image masks, full 62D state tokenization,
+strict projection migration and a small PI0.5 flow-loss forward/backward test. The actual pi05_base checkpoint
+was restored and matched against the full 62D model's abstract parameter tree: 51 tensors, three fresh action
+projection tensors, all other tensors compatible. This is not a full-data training or real-robot success claim.
