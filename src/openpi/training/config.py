@@ -69,6 +69,8 @@ class AssetsConfig:
 class DataConfig:
     # LeRobot repo id. If None, fake data will be created.
     repo_id: str | None = None
+    mcap_manifest_path: str | None = None
+    mcap_fps: int = 30
     # Directory within the assets directory containing the data assets.
     asset_id: str | None = None
     # Contains precomputed normalization stats. If None, normalization will not be performed.
@@ -469,6 +471,32 @@ class LeRobotTianjiSharpaDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class NativeTianjiMcapDataConfig(DataConfigFactory):
+    """Head-only native recording, using the recorded model world/EE frames."""
+
+    manifest_path: str = "configs/tianji_sharpa/native_mcap.json"
+    fps: int = 30
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        if model_config.model_type is not ModelType.PI05 or model_config.action_dim != 62:
+            raise ValueError("Native Tianji MCAP requires PI0.5/action_dim=62.")
+        if model_config.skill_action_loss_mask:
+            raise ValueError("The native 62D interface has no atomic-skill channel.")
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            mcap_manifest_path=self.manifest_path,
+            mcap_fps=self.fps,
+            data_transforms=_transforms.Group(
+                inputs=[tianji_sharpa_policy.TianjiSharpaInputs(head_only=True)],
+                outputs=[tianji_sharpa_policy.TianjiSharpaOutputs()],
+            ),
+            model_transforms=ModelTransformFactory()(model_config),
+            fixed_quantile_stats=LeRobotTianjiSharpaDataConfig().fixed_quantile_stats,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class RLDSDroidDataConfig(DataConfigFactory):
     """
     Config for training on DROID, using RLDS data format (for efficient training on larger datasets).
@@ -671,6 +699,29 @@ class TrainConfig:
 
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
+    TrainConfig(
+        name="pi05_tianji_sharpa_mcap",
+        model=pi0_config.Pi0Config(pi05=True, action_dim=62, action_horizon=50, max_token_len=512),
+        data=NativeTianjiMcapDataConfig(
+            repo_id="tianji_sharpa_mcap",
+            assets=AssetsConfig(asset_id="tianji_sharpa_mcap"),
+            manifest_path=os.environ.get("TIANJI_MCAP_MANIFEST", "configs/tianji_sharpa/native_mcap.json"),
+        ),
+        weight_loader=weight_loaders.ActionDimCheckpointWeightLoader(
+            os.environ.get("OPENPI_PRETRAIN_PARAMS", "gs://openpi-assets/checkpoints/pi05_base/params")
+        ),
+        checkpoint_base_dir=os.environ.get(
+            "TIANJI_CHECKPOINT_DIR", str(pathlib.Path.home() / ".cache/openpi/tianji_sharpa/checkpoints")
+        ),
+        policy_metadata={
+            **tianji_sharpa_policy.POLICY_METADATA,
+            "data_schema_id": "tianji_sharpa_native_mcap_v1",
+            "action_semantics": "absolute_model_ee_pose_absolute_sdk_hand_joints",
+            "pose_frame": "pinocchio_model_world",
+            "end_effectors": ["EE_0", "EE_1"],
+            "rgb_views": ["head"],
+        },
+    ),
     TrainConfig(
         name="pi05_tianji_sharpa_bimanual",
         model=pi0_config.Pi0Config(pi05=True, action_dim=62, action_horizon=50, max_token_len=512),

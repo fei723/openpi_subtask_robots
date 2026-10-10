@@ -1,8 +1,8 @@
 """62D Tianji + Sharpa boundary: left EE9/hand22, then right EE9/hand22.
 
-State is measured, actions are commanded absolute TCP targets (metres) and
-hand angles (radians). Each wrist is converted relative to its own measured
-TCP at the chunk start. Rotation encoding is [R[:, 0], R[:, 1]].
+State is measured, actions are commanded absolute end-effector targets (metres)
+and hand angles (radians). Each end effector is converted relative to its own
+measured frame at the chunk start. Rotation encoding is [R[:, 0], R[:, 1]].
 """
 
 import dataclasses
@@ -69,6 +69,7 @@ def transform_actions(state: np.ndarray, actions: np.ndarray, *, to_absolute: bo
 @dataclasses.dataclass(frozen=True)
 class TianjiSharpaInputs(transforms.DataTransformFn):
     model_type: _model.ModelType = _model.ModelType.PI05
+    head_only: bool = False
 
     def __call__(self, data: dict) -> dict:
         if self.model_type is not _model.ModelType.PI05:
@@ -76,10 +77,19 @@ class TianjiSharpaInputs(transforms.DataTransformFn):
         state = validate_vector(data["observation/state"])
         if state.shape != (STATE_DIM,):
             raise ValueError(f"Expected one (62,) observation state, got {state.shape}.")
+        images = {}
+        masks = {}
+        for target, source in CAMERA_KEYS.items():
+            if self.head_only and target != "base_0_rgb":
+                images[target] = np.zeros((224, 224, 3), dtype=np.uint8)
+                masks[target] = np.False_
+            else:
+                images[target] = _parse_image(data[source], name=source)
+                masks[target] = np.True_
         inputs = {
             "state": state,
-            "image": {target: _parse_image(data[source], name=source) for target, source in CAMERA_KEYS.items()},
-            "image_mask": dict.fromkeys(CAMERA_KEYS, np.True_),
+            "image": images,
+            "image_mask": masks,
         }
         if "actions" in data:
             inputs["actions"] = transform_actions(state, data["actions"])

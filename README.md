@@ -419,3 +419,32 @@ python -m openpi.shared.tianji_sharpa --validate-dataset "${DATASET_DIR}"
 
 Use H.264 explicitly when the pinned writer would otherwise default to AV1. Do not write generated files
 over the release templates; for alternate resolutions call build_features/build_contract with matching shapes.
+
+
+### Native Tianji/Sharpa MCAP
+
+`pi05_tianji_sharpa_mcap` reads portable ROS2 MCAP directly. Copy
+`configs/tianji_sharpa/native_mcap.json`, set the recording paths and task instructions,
+and declare each complete episode as `train` or `validation`. Paths are relative to
+the manifest. OpenPI reads training episodes; no LeRobot conversion is needed.
+
+```bash
+source env.sh
+export TIANJI_MCAP_MANIFEST="${NATIVE_MANIFEST}"
+python scripts/compute_norm_stats.py --config-name pi05_tianji_sharpa_mcap --num-workers 0
+python scripts/train.py pi05_tianji_sharpa_mcap --exp-name=tianji_native
+```
+
+The project dataset constructs 30Hz/H50 windows. It uses recorded model-world
+`EE_0/EE_1` poses, SDK hand angles in radians, and FK of submitted command targets.
+This profile has head RGB only; absent wrist views receive false model masks.
+It has distinct normalization assets from the earlier LeRobot/TCP profile.
+Source-time sampling selects the latest non-future record; stale observations,
+failed SDK submissions and incomplete action windows are excluded. RGB headers
+are acquisition-time references; native host timestamps are callback-time proxies.
+Receipt times remain accessible in the reader for latency analysis, but this path
+does not simulate online image delivery delay.
+
+`openpi.shared.tianji_mcap.McapEpisode.tactile_history` exposes original per-finger
+RAW, DEFORM and F6 records without downsampling. OpenPI currently uses RGB/state
+inputs; reading the archive does not add a tactile encoder to its architecture.

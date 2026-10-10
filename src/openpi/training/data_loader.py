@@ -132,6 +132,10 @@ def create_torch_dataset(
     data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
 ) -> Dataset:
     """Create a dataset for training."""
+    if data_config.mcap_manifest_path is not None:
+        from openpi.training.tianji_mcap_dataset import TianjiMcapDataset
+
+        return TianjiMcapDataset(data_config.mcap_manifest_path, action_horizon, fps=data_config.mcap_fps)
     repo_id = data_config.repo_id
     if repo_id is None:
         raise ValueError("Repo ID is not set. Cannot create dataset.")

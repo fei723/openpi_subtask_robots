@@ -147,12 +147,15 @@ def main(
             data_config, config.model.action_horizon, config.batch_size, max_frames
         )
     else:
-        _enable_legacy_lerobot_feature_compatibility()
-        if decode_videos:
-            print("Video decoding enabled while computing normalization statistics.")
+        if data_config.mcap_manifest_path is not None:
+            print("Computing native MCAP statistics from training episodes only.")
         else:
-            print("Video decoding disabled; using 32x32 zero-image placeholders.")
-            _disable_lerobot_video_decoding()
+            _enable_legacy_lerobot_feature_compatibility()
+            if decode_videos:
+                print("Video decoding enabled while computing normalization statistics.")
+            else:
+                print("Video decoding disabled; using 32x32 zero-image placeholders.")
+                _disable_lerobot_video_decoding()
         data_loader, num_batches = create_torch_dataloader(
             data_config, config.model.action_horizon, config.batch_size, config.model, num_workers, max_frames
         )
