@@ -270,7 +270,7 @@ def main(config: _config.TrainConfig):
             infos = []
         batch = next(data_iter)
 
-        if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:
+        if ((step + 1) % config.save_interval == 0 and step >= start_step) or step == config.num_train_steps - 1:
             _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step)
             if os.environ.get("DLC_ARCHIVE_ROOT"):
                 from scripts.dlc_run import archive_checkpoint
