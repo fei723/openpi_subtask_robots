@@ -1,6 +1,7 @@
 import dataclasses
 import functools
 import logging
+import os
 import platform
 from typing import Any
 
@@ -271,6 +272,11 @@ def main(config: _config.TrainConfig):
 
         if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:
             _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step)
+            if os.environ.get("DLC_ARCHIVE_ROOT"):
+                from scripts.dlc_run import archive_checkpoint
+
+                checkpoint_manager.wait_until_finished()
+                archive_checkpoint(config.checkpoint_dir / str(step))
 
     logging.info("Waiting for checkpoint manager to finish")
     checkpoint_manager.wait_until_finished()

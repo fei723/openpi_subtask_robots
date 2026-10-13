@@ -8,6 +8,7 @@ from typing import Protocol
 
 from etils import epath
 import jax
+import numpy as np
 import orbax.checkpoint as ocp
 import orbax.checkpoint.future as future
 
@@ -15,6 +16,41 @@ from openpi.shared import array_typing as at
 import openpi.shared.normalize as _normalize
 import openpi.training.data_loader as _data_loader
 import openpi.training.utils as training_utils
+
+
+class SequentialArrayHandler(ocp.type_handlers.ArrayHandler):
+    """Save one temporary device copy at a time to bound host staging memory."""
+
+    async def serialize(self, values, infos, args=None):
+        args = args or [ocp.SaveArgs()] * len(values)
+        completed = []
+        extended_metadata = {}
+        for value, info, arg in zip(values, infos, args, strict=True):
+            # JAX caches host copies on arrays. Copy the device array so the
+            # training state's arrays do not retain every staged host buffer.
+            copied = value.copy()
+            pending = await super().serialize([copied], [info], [arg])
+            for operation in pending:
+                await asyncio.to_thread(operation.result)
+            extended_metadata.update(self._ext_metadata)
+            completed.extend(pending)
+            del copied, pending
+        self._ext_metadata = extended_metadata
+        return completed
+
+
+def _checkpoint_handler():
+    handlers = ocp.type_handlers
+    registry = handlers.create_type_handler_registry(
+        (int, handlers.ScalarHandler()),
+        (float, handlers.ScalarHandler()),
+        (bytes, handlers.ScalarHandler()),
+        (np.number, handlers.ScalarHandler()),
+        (np.ndarray, handlers.NumpyHandler()),
+        (str, handlers.StringHandler()),
+        (jax.Array, SequentialArrayHandler()),
+    )
+    return ocp.PyTreeCheckpointHandler(type_handler_registry=registry, save_concurrent_gb=6, restore_concurrent_gb=6)
 
 
 def initialize_checkpoint_dir(
@@ -41,8 +77,8 @@ def initialize_checkpoint_dir(
         checkpoint_dir,
         item_handlers={
             "assets": CallbackHandler(),
-            "train_state": ocp.PyTreeCheckpointHandler(),
-            "params": ocp.PyTreeCheckpointHandler(),
+            "train_state": _checkpoint_handler(),
+            "params": _checkpoint_handler(),
         },
         options=ocp.CheckpointManagerOptions(
             max_to_keep=1,
