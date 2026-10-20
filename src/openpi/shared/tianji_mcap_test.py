@@ -7,6 +7,7 @@ import pickle
 import tempfile
 import unittest
 
+from mcap_ros2.decoder import DecoderFactory as BaseFactory
 from mcap_ros2.writer import Writer
 import numpy as np
 from PIL import Image
@@ -231,3 +232,48 @@ class McapReaderTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_deform_uses_lossless_memory_index_without_reading_raw(tmp_path, monkeypatch):
+    path = tmp_path / "selected.mcap"
+    write_episode(path)
+    reader = native.McapEpisode(path)
+    stamp = BASE + 40_000_000
+    expected = np.stack([
+        reader.tactile(reader.at(topic, stamp), topic)["DEFORM"][0]
+        for topic in native.TACTILE_TOPICS
+    ])
+    reader._tactile_cache.clear()  # noqa: SLF001
+    decoded_messages = []
+
+    class CountingFactory(BaseFactory):
+        def decoder_for(self, *args, **kwargs):
+            decoder = super().decoder_for(*args, **kwargs)
+
+            def decode(data):
+                decoded_messages.append(1)
+                return decoder(data)
+
+            return decode
+
+    monkeypatch.setattr(native, "DecoderFactory", CountingFactory)
+    np.testing.assert_array_equal(reader.deform(stamp), expected)
+    assert len(decoded_messages) == 0
+    np.testing.assert_array_equal(reader.deform(stamp), expected)
+    assert len(decoded_messages) == 0
+
+
+def test_deform_cache_stays_bounded_when_one_finger_becomes_stale(tmp_path):
+    path = tmp_path / "stale.mcap"
+    write_episode(path)
+    reader = native.McapEpisode(path)
+    topic = native.TACTILE_TOPICS[-1]
+    reader.streams[topic] = native.Stream(reader.streams[topic].records[:6])
+    for i in range(9):
+        stamp = BASE + round(i * 1e9 / 30)
+        if i < 4:
+            reader.deform(stamp)
+        else:
+            with pytest.raises(ValueError, match="No sufficiently recent record"):
+                reader.deform(stamp)
+        assert len(reader._deform_cache) <= 40  # noqa: SLF001

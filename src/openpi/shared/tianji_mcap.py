@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import io
 import json
 from pathlib import Path
+import zlib
 
 from mcap.reader import NonSeekingReader
 from mcap.reader import SeekingReader
@@ -159,7 +160,9 @@ class _CachedSummaryReader(SeekingReader):
 
 
 class McapEpisode:
-    """Keep numeric indices/JPEGs in memory; decode RAW/DEFORM lazily by chunk.
+    """Keep numeric indices/JPEGs and losslessly compressed DEFORM in memory.
+
+    RAW stays lazy; model DEFORM observations decompress only selected frames.
 
     No file handles survive a call, so PyTorch spawn workers can pickle this
     reader. The bounded cache contains original native frames, not aligned rows.
@@ -169,6 +172,8 @@ class McapEpisode:
         self.path = str(path)
         indexed = {topic: [] for topic in TOPICS}
         self._tactile_cache = OrderedDict()
+        self._deform_cache = OrderedDict()
+        self._deform_compressed = {}
         with open(self.path, "rb") as stream:
             # SeekingReader's insertion-order queue expands all chunks before
             # yielding messages. Stream this full scan one chunk at a time.
@@ -181,7 +186,13 @@ class McapEpisode:
                     clock = "host_callback_unix"
                     payload = metadata["data"]
                     if topic in TACTILE_TOPICS:
-                        value = metadata  # Tensor references remain in metadata; bytes are read lazily.
+                        value = metadata  # Keep original tensor references for full RAW history queries.
+                        reference = payload["frame"]["content"].get("DEFORM")
+                        if reference is not None:
+                            tensor = decoded.arrays[reference["__tensor__"]]
+                            self._deform_compressed[(topic, message.log_time)] = (
+                                tensor.dtype, zlib.compress(bytes(tensor.data), level=1)
+                            )
                     elif topic == ARM_STATE:
                         value = np.stack(
                             [
@@ -294,12 +305,20 @@ class McapEpisode:
         return self._tactile_cache[bucket][(topic, record.log_ns)]
 
     def deform(self, time_ns, *, max_age_ns=50_000_000):
-        return np.stack(
-            [
-                self.tactile(self.at(topic, time_ns, max_age_ns=max_age_ns), topic)["DEFORM"][0]
-                for topic in TACTILE_TOPICS
-            ]
-        )
+        values = []
+        for topic in TACTILE_TOPICS:
+            record = self.at(topic, time_ns, max_age_ns=max_age_ns)
+            key = (topic, record.log_ns)
+            if key not in self._deform_cache:
+                dtype, compressed = self._deform_compressed[key]
+                shape = tuple(record.value["data"]["frame"]["shape"]["DEFORM"])
+                deform = np.frombuffer(zlib.decompress(compressed), dtype=np.dtype(dtype)).reshape(shape)
+                self._deform_cache[key] = deform[0]
+            values.append(self._deform_cache[key])
+            self._deform_cache.move_to_end(key)
+            while len(self._deform_cache) > 40:
+                self._deform_cache.popitem(last=False)
+        return np.stack(values)
 
     def tactile_history(self, topic, start_ns, end_ns):
         """Original per-finger frames in [start,end], including RAW/DEFORM/F6 and both clocks."""
