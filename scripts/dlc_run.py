@@ -10,8 +10,12 @@ import signal
 import subprocess
 import sys
 
-DATA_ROOT = Path("/mnt/data/zsh/data/TJ_sharpa/test/real_20261012")
-RUN_ROOT = Path("/mnt/data/zsh/runs/TJ_sharpa/tianji_sharpa_v001")
+DATA_ROOT = Path(os.environ.get("TIANJI_DATA_ROOT", "/mnt/data/zsh/data/TJ_sharpa/test/real_20261012"))
+RUN_ROOT = Path(os.environ.get("TIANJI_RUN_ROOT", "/mnt/data/zsh/runs/TJ_sharpa/tianji_sharpa_v001"))
+ASSET_VERSION = os.environ.get("TIANJI_ASSET_VERSION", "v001")
+TOKENIZER_PATH = Path(
+    os.environ.get("TIANJI_TOKENIZER_PATH", str(RUN_ROOT / "preparation/runtime_assets/paligemma_tokenizer.model"))
+)
 WEIGHT_ROOT = Path("/mnt/data/zsh/code/model")
 
 
@@ -218,13 +222,13 @@ def main():
     local.mkdir(parents=True, exist_ok=False)
     for name in ("logs", "manifests"):
         (local / name).mkdir()
-    shutil.copytree(RUN_ROOT / args.model / "v001/assets", local / "assets")
+    shutil.copytree(RUN_ROOT / args.model / ASSET_VERSION / "assets", local / "assets")
     shutil.copyfile(DATA_ROOT / "native_mcap.json", local / "manifests/native_mcap.json")
     if args.model in ("openpi", "ftp1"):
         cache = local / "cache/big_vision"
         cache.mkdir(parents=True)
         shutil.copyfile(
-            RUN_ROOT / "preparation/runtime_assets/paligemma_tokenizer.model",
+            TOKENIZER_PATH,
             cache / "paligemma_tokenizer.model",
         )
     if args.prepare_only:
@@ -263,6 +267,8 @@ def main():
         "batch_size_per_gpu": args.batch_size // args.gpus,
         "global_batch_size": args.batch_size,
         "gradient_accumulation_steps": 1,
+        "data_root": str(DATA_ROOT),
+        "asset_version": ASSET_VERSION,
         "save_interval_updates": 2000,
         "command": command,
         "job_id": env.get("DLC_JOB_ID"),
