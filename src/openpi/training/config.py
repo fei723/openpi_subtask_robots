@@ -71,6 +71,7 @@ class DataConfig:
     repo_id: str | None = None
     mcap_manifest_path: str | None = None
     mcap_fps: int = 30
+    mcap_rgb_views: tuple[str, ...] = ("head",)
     # Directory within the assets directory containing the data assets.
     asset_id: str | None = None
     # Contains precomputed normalization stats. If None, normalization will not be performed.
@@ -472,10 +473,11 @@ class LeRobotTianjiSharpaDataConfig(DataConfigFactory):
 
 @dataclasses.dataclass(frozen=True)
 class NativeTianjiMcapDataConfig(DataConfigFactory):
-    """Head-only native recording, using the recorded model world/EE frames."""
+    """Native recording with selected RGB views in the recorded model world/EE frames."""
 
     manifest_path: str = "configs/tianji_sharpa/native_mcap.json"
     fps: int = 30
+    rgb_views: tuple[str, ...] = ("head",)
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
@@ -483,12 +485,15 @@ class NativeTianjiMcapDataConfig(DataConfigFactory):
             raise ValueError("Native Tianji MCAP requires PI0.5/action_dim=62.")
         if model_config.skill_action_loss_mask:
             raise ValueError("The native 62D interface has no atomic-skill channel.")
+        if self.rgb_views not in (("head",), ("head", "left_wrist", "right_wrist")):
+            raise ValueError("Native OpenPI supports head-only or head/left_wrist/right_wrist RGB inputs.")
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
             mcap_manifest_path=self.manifest_path,
             mcap_fps=self.fps,
+            mcap_rgb_views=self.rgb_views,
             data_transforms=_transforms.Group(
-                inputs=[tianji_sharpa_policy.TianjiSharpaInputs(head_only=True)],
+                inputs=[tianji_sharpa_policy.TianjiSharpaInputs(head_only=self.rgb_views == ("head",))],
                 outputs=[tianji_sharpa_policy.TianjiSharpaOutputs()],
             ),
             model_transforms=ModelTransformFactory()(model_config),

@@ -22,6 +22,11 @@ from PIL import Image
 SIDES = ("left", "right")
 FINGERS = ("thumb", "index", "middle", "ring", "pinky")
 HEAD = "/camera/head/color/image_raw/compressed"
+RGB_TOPICS = {
+    "head": HEAD,
+    "left_wrist": "/camera/left_wrist/color/image_raw/compressed",
+    "right_wrist": "/camera/right_wrist/color/image_raw/compressed",
+}
 ARM_STATE = "/tianji_arm/native_state"
 ARM_COMMAND = "/tianji_arm/native_command"
 HAND_NAMES = (
@@ -168,9 +173,11 @@ class McapEpisode:
     reader. The bounded cache contains original native frames, not aligned rows.
     """
 
-    def __init__(self, path):
+    def __init__(self, path, *, rgb_views=("head",)):
         self.path = str(path)
-        indexed = {topic: [] for topic in TOPICS}
+        self.rgb_topics = {view: RGB_TOPICS[view] for view in rgb_views}
+        topics = tuple(dict.fromkeys((*TOPICS, *self.rgb_topics.values())))
+        indexed = {topic: [] for topic in topics}
         self._tactile_cache = OrderedDict()
         self._deform_cache = OrderedDict()
         self._deform_compressed = {}
@@ -178,7 +185,7 @@ class McapEpisode:
             # SeekingReader's insertion-order queue expands all chunks before
             # yielding messages. Stream this full scan one chunk at a time.
             reader = NonSeekingReader(stream, decoder_factories=[DecoderFactory()])
-            for _, channel, message, decoded in reader.iter_decoded_messages(topics=TOPICS, log_time_order=False):
+            for _, channel, message, decoded in reader.iter_decoded_messages(topics=topics, log_time_order=False):
                 topic = channel.topic
                 if hasattr(decoded, "metadata_json"):
                     metadata = json.loads(decoded.metadata_json)
@@ -213,7 +220,7 @@ class McapEpisode:
                     stamp = decoded.header.stamp
                     source = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
                     clock = "ros_header_unix"
-                    if topic == HEAD:
+                    if topic in RGB_TOPICS.values():
                         value = bytes(decoded.data)
                     elif "/ee_pose_" in topic:
                         value = _pose9(decoded)
@@ -225,6 +232,9 @@ class McapEpisode:
             stream.seek(0)
             self._summary = make_reader(stream).get_summary()
         self.streams = {topic: Stream(records) for topic, records in indexed.items() if records}
+        missing_rgb = set(self.rgb_topics.values()) - self.streams.keys()
+        if missing_rgb:
+            raise ValueError(f"Missing requested RGB streams in {self.path}: {sorted(missing_rgb)}")
 
     def at(self, topic, time_ns, *, max_age_ns=None):
         return self.streams[topic].at(time_ns, max_age_ns=max_age_ns)
@@ -278,7 +288,10 @@ class McapEpisode:
         return force
 
     def head(self, time_ns, *, max_age_ns=100_000_000):
-        record = self.at(HEAD, time_ns, max_age_ns=max_age_ns)
+        return self.rgb("head", time_ns, max_age_ns=max_age_ns)
+
+    def rgb(self, view, time_ns, *, max_age_ns=100_000_000):
+        record = self.at(RGB_TOPICS[view], time_ns, max_age_ns=max_age_ns)
         return np.asarray(Image.open(io.BytesIO(record.value)).convert("RGB"))
 
     def tactile(self, record, topic):

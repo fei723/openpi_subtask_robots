@@ -171,8 +171,11 @@ def openpi_train():
     steps = int(os.environ["DLC_TRAIN_STEPS"])
     gpus = int(os.environ.get("DLC_TRAIN_GPUS", "1"))
     batch_size = int(os.environ.get("DLC_TRAIN_BATCH_SIZE", "32"))
+    rgb_views = tuple(json.loads(os.environ.get("DLC_RGB_VIEWS", '["head"]')))
     config = dataclasses.replace(
         base,
+        data=dataclasses.replace(base.data, rgb_views=rgb_views),
+        policy_metadata={**base.policy_metadata, "rgb_views": list(rgb_views)},
         exp_name=os.environ["DLC_RUN_ID"],
         assets_base_dir=str(local / "assets"),
         checkpoint_base_dir=str(local / "checkpoints"),
@@ -199,6 +202,7 @@ def main():
     parser.add_argument("--steps", type=int, default=10000)
     parser.add_argument("--gpus", type=int, choices=(1, 2), default=1)
     parser.add_argument("--batch-size", type=int, help="Global batch size; no gradient accumulation")
+    parser.add_argument("--rgb-views", nargs="+", choices=("head", "left_wrist", "right_wrist"), default=["head"])
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -212,6 +216,10 @@ def main():
         args.batch_size = 1 if args.smoke else 32
     if args.batch_size <= 0 or args.batch_size % args.gpus:
         parser.error("--batch-size must be positive and divisible by --gpus")
+    if args.rgb_views not in (["head"], ["head", "left_wrist", "right_wrist"]):
+        parser.error("--rgb-views must be head, or head left_wrist right_wrist")
+    if args.rgb_views != ["head"] and args.model != "openpi":
+        parser.error("--rgb-views currently selects native OpenPI inputs")
     project = Path(__file__).resolve().parents[1]
     local = args.local_root / args.model / args.run_id
     archive = RUN_ROOT / args.model / args.run_id
@@ -244,6 +252,7 @@ def main():
             "DLC_TRAIN_STEPS": str(args.steps),
             "DLC_TRAIN_GPUS": str(args.gpus),
             "DLC_TRAIN_BATCH_SIZE": str(args.batch_size),
+            "DLC_RGB_VIEWS": json.dumps(args.rgb_views),
             "WANDB_MODE": "disabled",
             "PYTHONUNBUFFERED": "1",
             "HF_HUB_OFFLINE": "1",
@@ -266,6 +275,7 @@ def main():
         "gpus": args.gpus,
         "batch_size_per_gpu": args.batch_size // args.gpus,
         "global_batch_size": args.batch_size,
+        "rgb_views": args.rgb_views,
         "gradient_accumulation_steps": 1,
         "data_root": str(DATA_ROOT),
         "asset_version": ASSET_VERSION,

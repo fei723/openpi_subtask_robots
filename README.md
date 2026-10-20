@@ -437,13 +437,27 @@ python scripts/train.py pi05_tianji_sharpa_mcap --exp-name=tianji_native
 
 The project dataset constructs 30Hz/H50 windows. It uses recorded model-world
 `EE_0/EE_1` poses, SDK hand angles in radians, and FK of submitted command targets.
-This profile has head RGB only; absent wrist views receive false model masks.
+This profile defaults to head RGB only; absent wrist views receive false model masks.
+For three-view training, set `NativeTianjiMcapDataConfig.rgb_views` to
+`("head", "left_wrist", "right_wrist")`. The DLC launcher exposes this as
+`--rgb-views head left_wrist right_wrist`; it passes the selection to the training
+child and records it in the run metadata. Actual wrist RGB streams are required.
+All selected cameras use their ROS header timestamps and a 100ms age limit.
+The 62D state/action layout, H50 window and model architecture stay the same.
 It has distinct normalization assets from the earlier LeRobot/TCP profile.
 Source-time sampling selects the latest non-future record; stale observations,
 failed SDK submissions and incomplete action windows are excluded. RGB headers
 are acquisition-time references; native host timestamps are callback-time proxies.
 Receipt times remain accessible in the reader for latency analysis, but this path
 does not simulate online image delivery delay.
+
+For a view-only comparison on the same recordings and episode split, reuse the
+baseline's train-only state/action normalization; RGB uses fixed pixel scaling.
+Additional stale-camera filtering may exclude observation anchors, which should
+be reported with the new run. Each new native checkpoint saves its view selection
+in `assets/tianji_sharpa_mcap/input_profile.json`. `scripts/serve_tianji.py`
+reads this file automatically and requires the corresponding wrist image fields;
+older checkpoints without the file keep their original head-only behavior.
 
 `openpi.shared.tianji_mcap.McapEpisode.tactile_history` exposes original per-finger
 RAW, DEFORM and F6 records without downsampling. OpenPI currently uses RGB/state

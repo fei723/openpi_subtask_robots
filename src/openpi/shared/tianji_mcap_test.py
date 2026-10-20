@@ -74,7 +74,9 @@ uint8[] data
 )
 
 
-def write_episode(path, *, frames=9, offset=0, failed_frame=None, quaternion=(0, 0, 0, 1)):
+def write_episode(
+    path, *, frames=9, offset=0, failed_frame=None, quaternion=(0, 0, 0, 1), wrist_missing_frames=(), wrists=False
+):
     image_bytes = io.BytesIO()
     Image.fromarray(np.full((6, 8, 3), 127, dtype=np.uint8)).save(image_bytes, format="JPEG")
     with Writer(str(path), chunk_size=1024) as writer:
@@ -146,6 +148,15 @@ def write_episode(path, *, frames=9, offset=0, failed_frame=None, quaternion=(0,
                 {"header": header, "format": "jpeg", "data": image_bytes.getvalue()},
                 log_time=time_ns + 300_000_000,
             )
+            if wrists and i not in wrist_missing_frames:
+                for view, intensity in (("left_wrist", 32), ("right_wrist", 224)):
+                    wrist_bytes = io.BytesIO()
+                    Image.fromarray(np.full((6, 8, 3), intensity, dtype=np.uint8)).save(wrist_bytes, format="JPEG")
+                    writer.write_message(
+                        native.RGB_TOPICS[view], rgb,
+                        {"header": header, "format": "jpeg", "data": wrist_bytes.getvalue()},
+                        log_time=time_ns + 80_000_000,
+                    )
             # Two native tactile frames per model frame. Logical shape differs from flat TypedArray shape.
             for subframe in (0, 1):
                 time_ns += subframe * 5_000_000

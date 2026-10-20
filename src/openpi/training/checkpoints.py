@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures as futures
 import dataclasses
+import json
 import logging
 from typing import Protocol
 
@@ -110,6 +111,10 @@ def save_state(
         norm_stats = data_config.norm_stats
         if norm_stats is not None and data_config.asset_id is not None:
             _normalize.save(directory / data_config.asset_id, norm_stats)
+            if data_config.mcap_manifest_path is not None:
+                (directory / data_config.asset_id / "input_profile.json").write_text(
+                    json.dumps({"rgb_views": list(data_config.mcap_rgb_views)}, indent=2) + "\n"
+                )
 
     # Split params that can be used for inference into a separate item.
     with at.disable_typechecking():
