@@ -453,6 +453,15 @@ does not simulate online image delivery delay.
 
 For a view-only comparison on the same recordings and episode split, reuse the
 baseline's train-only state/action normalization; RGB uses fixed pixel scaling.
+
+For paired open-loop evaluation, pass the same `--selection` to each checkpoint
+with `scripts/eval_tianji_mcap.py`. Select three-camera inputs explicitly with
+`--rgb-views head left_wrist right_wrist`; the default remains head only.
+The evaluator checks all selected cameras at every frozen observation time,
+enables their model masks and scores absolute EE62 command predictions over the
+common first 16 steps. Missing or stale wrist frames cause an error rather than
+camera substitution. Compare physical-unit errors on identical observations and
+targets; these offline errors do not measure closed-loop task success.
 Additional stale-camera filtering may exclude observation anchors, which should
 be reported with the new run. Each new native checkpoint saves its view selection
 in `assets/tianji_sharpa_mcap/input_profile.json`. `scripts/serve_tianji.py`

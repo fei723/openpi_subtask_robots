@@ -1,9 +1,11 @@
 import numpy as np
+import pytest
 from scipy.spatial.transform import Rotation
 
 from scripts.eval_tianji_mcap import active_anchors
 from scripts.eval_tianji_mcap import episode_anchors
 from scripts.eval_tianji_mcap import physical_metrics
+from scripts.eval_tianji_mcap import rgb_observation
 from scripts.eval_tianji_mcap import summarize
 
 
@@ -12,6 +14,30 @@ def identity_states(n):
     states[:, 3:9] = [1, 0, 0, 0, 1, 0]
     states[:, 34:40] = [1, 0, 0, 0, 1, 0]
     return states
+
+
+def test_three_view_evaluation_preserves_camera_identity_and_requires_wrist_frames():
+    images = {view: np.full((2, 3, 3), i, dtype=np.uint8)
+              for i, view in enumerate(("head", "left_wrist", "right_wrist"))}
+
+    class Reader:
+        def rgb(self, view, time_ns):
+            assert time_ns == 123
+            if view == "right_wrist" and self.stale:
+                raise ValueError("Right wrist RGB too old")
+            return images[view]
+
+        stale = False
+
+    reader = Reader()
+    obs = rgb_observation(reader, 123, ("head", "left_wrist", "right_wrist"))
+    assert obs["observation/image"] is images["head"]
+    assert obs["observation/left_wrist_image"] is images["left_wrist"]
+    assert obs["observation/right_wrist_image"] is images["right_wrist"]
+    assert set(rgb_observation(reader, 123, ("head",))) == {"observation/image"}
+    reader.stale = True
+    with pytest.raises(ValueError, match="Right wrist RGB too old"):
+        rgb_observation(reader, 123, ("head", "left_wrist", "right_wrist"))
 
 
 def test_metrics_restore_physical_units_and_column_rotations():

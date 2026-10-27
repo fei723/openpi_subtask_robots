@@ -123,7 +123,7 @@ def load_evaluation(args):
     episodes, selection = [], []
     for entry in entries:
         print(f"Indexing validation {entry['episode_id']}", flush=True)
-        reader = McapEpisode(entry["path"])
+        reader = McapEpisode(entry["path"], rgb_views=args.rgb_views)
         if saved:
             selected = next(x for x in saved["episodes"] if x["episode_id"] == entry["episode_id"])
             if selected["path"] != entry["path"] or selected["task"] != entry["task"]:
@@ -135,6 +135,9 @@ def load_evaluation(args):
             times = times[: args.max_anchors]
         if not times:
             raise ValueError(f"No complete evaluation windows in {entry['episode_id']}.")
+        for t in times:
+            for topic in reader.rgb_topics.values():
+                reader.at(topic, t, max_age_ns=100_000_000)
         states = np.stack([reader.vector(t) for t in times])
         joints = np.stack([reader.joints(t) for t in times])
         targets = np.stack(
@@ -178,6 +181,11 @@ def openpi_policy(args, checkpoint, *, pretrained=False):
     from openpi.training import config
 
     base = config.get_config("pi05_tianji_sharpa_mcap")
+    base = dataclasses.replace(
+        base,
+        data=dataclasses.replace(base.data, rgb_views=tuple(args.rgb_views)),
+        policy_metadata={**base.policy_metadata, "rgb_views": list(args.rgb_views)},
+    )
     stats = normalize.load(args.norm_checkpoint / "assets" / "tianji_sharpa_mcap")
     if not pretrained:
         return policy_config.create_trained_policy(
@@ -228,7 +236,15 @@ def ftp1_policy(args, checkpoint, *, pretrained=False):
     if wrapper.domain_norm_stats is None:
         raise ValueError("Missing training normalization; refusing unnormalized evaluation.")
     torch.cuda.synchronize()
-    return TianjiSharpaFTP1Policy(wrapper, head_only=True)
+    return TianjiSharpaFTP1Policy(wrapper, head_only=tuple(args.rgb_views) == ("head",), native_mcap=True)
+
+
+def rgb_observation(reader, time_ns, rgb_views):
+    """Preserve camera identity and use the reader's causal freshness checks."""
+    return {
+        "observation/image" if view == "head" else f"observation/{view}_image": reader.rgb(view, time_ns)
+        for view in rgb_views
+    }
 
 
 def summarize(episodes, predictions, latency):
@@ -280,7 +296,11 @@ def evaluate(args, episodes, label, checkpoint=None):
             else:
                 cache = ep.setdefault("observations", {})
                 if i not in cache:
-                    obs = {"observation/state": state, "observation/image": ep["reader"].head(t), "prompt": ep["task"]}
+                    obs = {
+                        "observation/state": state,
+                        **rgb_observation(ep["reader"], t, args.rgb_views),
+                        "prompt": ep["task"],
+                    }
                     if args.model == "ftp1":
                         frames = ep["reader"].deform(t)
                         obs.update(
@@ -327,6 +347,7 @@ def evaluate(args, episodes, label, checkpoint=None):
         seed=args.seed,
         horizon=args.horizon,
         inference_steps=args.inference_steps,
+        rgb_views=list(args.rgb_views),
         native_horizon=16 if backend is None else backend.metadata.get("action_horizon", 50),
         active_thresholds={"position_m": 0.005, "rotation_deg": 3, "hand_rad": 0.05},
     )
@@ -368,6 +389,7 @@ def main():
     parser.add_argument("--fps", type=int, default=30)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--inference-steps", type=int, default=10)
+    parser.add_argument("--rgb-views", nargs="+", choices=("head", "left_wrist", "right_wrist"), default=["head"])
     parser.add_argument("--max-anchors", type=int, default=0, help="Per-episode limit, only for smoke checks")
     args = parser.parse_args()
     if args.fps <= 0 or not 0 < args.horizon <= args.required_future or args.inference_steps <= 0:
@@ -378,6 +400,8 @@ def main():
         parser.error("--include-pretrained requires --pretrained-dir")
     if args.max_anchors < 0:
         parser.error("--max-anchors must be non-negative")
+    if tuple(args.rgb_views) not in (("head",), ("head", "left_wrist", "right_wrist")):
+        parser.error("--rgb-views must be head, or head left_wrist right_wrist")
     episodes, selection = load_evaluation(args)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     if args.selection and not args.selection.exists():
