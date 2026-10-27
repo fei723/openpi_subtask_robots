@@ -115,6 +115,13 @@ def save_state(
                 (directory / data_config.asset_id / "input_profile.json").write_text(
                     json.dumps({"rgb_views": list(data_config.mcap_rgb_views)}, indent=2) + "\n"
                 )
+            if data_config.lerobot_collection_path is not None:
+                (directory / data_config.asset_id / "input_profile.json").write_text(
+                    json.dumps({"rgb_views": list(data_config.lerobot_rgb_views)}, indent=2) + "\n"
+                )
+                (directory / data_config.asset_id / "lerobot_profile.json").write_text(
+                    epath.Path(data_config.lerobot_norm_profile_path).read_text()
+                )
 
     # Split params that can be used for inference into a separate item.
     with at.disable_typechecking():

@@ -12,13 +12,19 @@ from scripts import dlc_run
 from scripts import serve_tianji
 
 
+@pytest.mark.parametrize("teleop", [False, True])
 @pytest.mark.parametrize("views", [("head",), ("head", "left_wrist", "right_wrist")])
-def test_checkpoint_saves_view_profile_and_server_uses_it(tmp_path, monkeypatch, views):
+def test_checkpoint_saves_view_profile_and_server_uses_it(tmp_path, monkeypatch, views, teleop):
     checkpoint = tmp_path / "checkpoint"
     assets = checkpoint / "assets"
     assets.mkdir(parents=True)
+    asset_id = "tianji_sharpa_lerobot" if teleop else "tianji_sharpa_mcap"
+    profile = tmp_path / "lerobot_profile.json"
+    profile.write_text('{"data_schema_id":"tianji_sharpa_lerobot_teleop_v1"}')
     data_config = DataConfig(
-        asset_id="tianji_sharpa_mcap", mcap_manifest_path="recording.json", mcap_rgb_views=views,
+        asset_id=asset_id, mcap_manifest_path=None if teleop else "recording.json", mcap_rgb_views=views,
+        lerobot_collection_path="dataset.json" if teleop else None, lerobot_rgb_views=views,
+        lerobot_norm_profile_path=str(profile) if teleop else None,
         norm_stats={"state": normalize.NormStats(mean=np.zeros(62), std=np.ones(62))},
     )
 
@@ -28,10 +34,12 @@ def test_checkpoint_saves_view_profile_and_server_uses_it(tmp_path, monkeypatch,
 
     monkeypatch.setattr(checkpoints, "_split_params", lambda state: ({}, {}))
     checkpoints.save_state(Manager(), None, SimpleNamespace(data_config=lambda: data_config), 1999)
-    assert json.loads((assets / "tianji_sharpa_mcap/input_profile.json").read_text())["rgb_views"] == list(views)
-    if views == ("head",):
+    assert json.loads((assets / asset_id / "input_profile.json").read_text())["rgb_views"] == list(views)
+    if teleop:
+        assert (assets / asset_id / "lerobot_profile.json").read_text() == profile.read_text()
+    if views == ("head",) and not teleop:
         # Old head-only checkpoints have no profile file.
-        (assets / "tianji_sharpa_mcap/input_profile.json").unlink()
+        (assets / asset_id / "input_profile.json").unlink()
 
     import openpi.policies.policy_config as policy_config
     import openpi.serving.websocket_policy_server as serving
@@ -40,6 +48,9 @@ def test_checkpoint_saves_view_profile_and_server_uses_it(tmp_path, monkeypatch,
 
     def create_policy(config, checkpoint_dir):
         assert config.data.rgb_views == views
+        assert (config.name == "pi05_tianji_sharpa_lerobot") == teleop
+        if teleop:
+            assert config.policy_metadata["action_semantics"] == "absolute_world_teleop_arm_pose_absolute_teleop_hand_joints"
         observed["config"] = config
 
         def infer(observation):

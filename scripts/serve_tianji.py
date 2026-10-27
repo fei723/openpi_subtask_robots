@@ -1,4 +1,7 @@
-"""Serve native-MCAP Tianji/Sharpa policies using their saved RGB input profile."""
+"""Serve Tianji/Sharpa policies using their saved label and RGB input profile."""
+
+# Configure the runtime cache before importing model code.
+# ruff: noqa: PLC0415
 
 import argparse
 import dataclasses
@@ -18,15 +21,20 @@ def main():
     args = parser.parse_args()
     os.environ.setdefault("OPENPI_DATA_HOME", str(Path(args.checkpoint_dir).resolve().parent))
     os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
-    from openpi.policies.policy_config import create_trained_policy  # noqa: PLC0415 -- set cache root first
-    from openpi.serving.websocket_policy_server import WebsocketPolicyServer  # noqa: PLC0415
-    from openpi.training.config import get_config  # noqa: PLC0415
+    from openpi.policies.policy_config import create_trained_policy
+    from openpi.serving.websocket_policy_server import WebsocketPolicyServer
+    from openpi.training.config import get_config
 
-    config = get_config("pi05_tianji_sharpa_mcap")
-    profile_path = Path(args.checkpoint_dir) / "assets/tianji_sharpa_mcap/input_profile.json"
+    teleop_targets = (Path(args.checkpoint_dir) / "assets/tianji_sharpa_lerobot").is_dir()
+    config = get_config("pi05_tianji_sharpa_lerobot" if teleop_targets else "pi05_tianji_sharpa_mcap")
+    asset_id = "tianji_sharpa_lerobot" if teleop_targets else "tianji_sharpa_mcap"
+    profile_path = Path(args.checkpoint_dir) / "assets" / asset_id / "input_profile.json"
+    if teleop_targets and not profile_path.is_file():
+        raise ValueError("LeRobot checkpoint is missing its input profile")
     rgb_views = tuple(json.loads(profile_path.read_text())["rgb_views"]) if profile_path.exists() else ("head",)
     config = dataclasses.replace(
-        config, data=dataclasses.replace(config.data, rgb_views=rgb_views),
+        config,
+        data=dataclasses.replace(config.data, rgb_views=rgb_views),
         policy_metadata={**config.policy_metadata, "rgb_views": list(rgb_views)},
     )
     policy = create_trained_policy(config, args.checkpoint_dir)

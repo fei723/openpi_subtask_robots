@@ -63,6 +63,7 @@ def warmup_steps(steps, requested=100):
 
 
 def train_command(args, local, project):
+    data_format = getattr(args, "data_format", "mcap")
     assets = local / "assets"
     checkpoints = local / "checkpoints"
     if args.model == "openpi":
@@ -72,9 +73,9 @@ def train_command(args, local, project):
             sys.executable,
             "-u",
             "scripts/zarr_train_ftp1_pytorch.py",
-            "ftp1_tianji_sharpa_mcap",
+            "ftp1_tianji_sharpa_lerobot" if data_format == "lerobot" else "ftp1_tianji_sharpa_mcap",
             f"--exp_name={args.run_id}",
-            f"--dataset_config_path={DATA_ROOT / 'mcap_datasets.json'}",
+            f"--dataset_config_path={DATA_ROOT / ('ftp1_datasets.json' if data_format == 'lerobot' else 'mcap_datasets.json')}",
             f"--assets_base_dir={assets}",
             f"--checkpoint_base_dir={checkpoints}",
             f"--batch_size={args.batch_size}",
@@ -123,10 +124,10 @@ def train_command(args, local, project):
         "--model-path",
         str(WEIGHT_ROOT / "qwen/Qwen3-VL-2B-Instruct"),
         "--data-path",
-        str(DATA_ROOT / "native_mcap.json"),
+        str(DATA_ROOT / ("dataset.json" if data_format == "lerobot" else "native_mcap.json")),
         "--data-format",
-        "mcap",
-        "--mcap-stats-path",
+        data_format,
+        "--lerobot-stats-path" if data_format == "lerobot" else "--mcap-stats-path",
         str(assets / "norm_stats.json"),
         "--output-dir",
         str(checkpoints),
@@ -152,9 +153,9 @@ def train_command(args, local, project):
         "--max_ckpts",
         "2",
         "--val_ratio",
-        "0.1",
+        "0" if data_format == "lerobot" else "0.1",
         "--val_freq",
-        str(0 if args.smoke else 500),
+        str(0 if args.smoke or data_format == "lerobot" else 500),
         "--max_val_batches",
         "50",
     ]
@@ -167,7 +168,7 @@ def openpi_train():
     from scripts.train import main as train  # noqa: PLC0415
 
     local = Path(os.environ["DLC_LOCAL_RUN"])
-    base = config_lib.get_config("pi05_tianji_sharpa_mcap")
+    base = config_lib.get_config("pi05_tianji_sharpa_lerobot" if os.environ.get("TIANJI_DATA_FORMAT") == "lerobot" else "pi05_tianji_sharpa_mcap")
     steps = int(os.environ["DLC_TRAIN_STEPS"])
     gpus = int(os.environ.get("DLC_TRAIN_GPUS", "1"))
     batch_size = int(os.environ.get("DLC_TRAIN_BATCH_SIZE", "32"))
@@ -196,18 +197,34 @@ def openpi_train():
 
 
 def main():
+    global DATA_ROOT, RUN_ROOT
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=("openpi", "ftp1", "t-rex"), required=True)
     parser.add_argument("--run-id", required=True)
+    parser.add_argument("--data-format", choices=("mcap", "lerobot"), default="mcap")
+    parser.add_argument("--data-root", type=Path)
     parser.add_argument("--steps", type=int, default=10000)
     parser.add_argument("--gpus", type=int, choices=(1, 2), default=1)
     parser.add_argument("--batch-size", type=int, help="Global batch size; no gradient accumulation")
-    parser.add_argument("--rgb-views", nargs="+", choices=("head", "left_wrist", "right_wrist"), default=["head"])
+    parser.add_argument("--rgb-views", nargs="+", choices=("head", "left_wrist", "right_wrist"), default=None)
+    parser.add_argument("--no-validation", action="store_true")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--local-root", type=Path, default=Path("/mnt/workspace/zsh/dlc"))
     args = parser.parse_args()
+    if args.data_root is not None:
+        DATA_ROOT = args.data_root
+    if args.rgb_views is None:
+        args.rgb_views = ["head", "left_wrist", "right_wrist"] if args.data_format == "lerobot" else ["head"]
+    if args.data_format == "lerobot":
+        if args.data_root is None and "TIANJI_DATA_ROOT" not in os.environ:
+            parser.error("LeRobot requires --data-root pointing to a task collection")
+        if not (DATA_ROOT / "dataset.json").is_file():
+            parser.error(f"Missing LeRobot task collection: {DATA_ROOT / 'dataset.json'}")
+        if "TIANJI_RUN_ROOT" not in os.environ:
+            RUN_ROOT = Path("/mnt/data/zsh/runs/TJ_sharpa/lerobot_v002") / DATA_ROOT.name
+        args.no_validation = True
     if args.smoke:
         args.steps = 2
     if args.steps <= 0:
@@ -218,7 +235,7 @@ def main():
         parser.error("--batch-size must be positive and divisible by --gpus")
     if args.rgb_views not in (["head"], ["head", "left_wrist", "right_wrist"]):
         parser.error("--rgb-views must be head, or head left_wrist right_wrist")
-    if args.rgb_views != ["head"] and args.model != "openpi":
+    if args.data_format == "mcap" and args.rgb_views != ["head"] and args.model != "openpi":
         parser.error("--rgb-views currently selects native OpenPI inputs")
     project = Path(__file__).resolve().parents[1]
     local = args.local_root / args.model / args.run_id
@@ -231,7 +248,8 @@ def main():
     for name in ("logs", "manifests"):
         (local / name).mkdir()
     shutil.copytree(RUN_ROOT / args.model / ASSET_VERSION / "assets", local / "assets")
-    shutil.copyfile(DATA_ROOT / "native_mcap.json", local / "manifests/native_mcap.json")
+    data_manifest = "dataset.json" if args.data_format == "lerobot" else "native_mcap.json"
+    shutil.copyfile(DATA_ROOT / data_manifest, local / "manifests" / data_manifest)
     if args.model in ("openpi", "ftp1"):
         cache = local / "cache/big_vision"
         cache.mkdir(parents=True)
@@ -246,13 +264,16 @@ def main():
     env = os.environ.copy()
     env.update(
         {
+            "TIANJI_DATA_FORMAT": args.data_format,
+            "TIANJI_DATA_ROOT": str(DATA_ROOT),
+            "TIANJI_LEROBOT_COLLECTION": str(DATA_ROOT / "dataset.json"),
+            "DLC_RGB_VIEWS": json.dumps(args.rgb_views),
             "DLC_LOCAL_RUN": str(local),
             "DLC_ARCHIVE_ROOT": str(archive),
             "DLC_RUN_ID": args.run_id,
             "DLC_TRAIN_STEPS": str(args.steps),
             "DLC_TRAIN_GPUS": str(args.gpus),
             "DLC_TRAIN_BATCH_SIZE": str(args.batch_size),
-            "DLC_RGB_VIEWS": json.dumps(args.rgb_views),
             "WANDB_MODE": "disabled",
             "PYTHONUNBUFFERED": "1",
             "HF_HUB_OFFLINE": "1",
@@ -278,6 +299,8 @@ def main():
         "rgb_views": args.rgb_views,
         "gradient_accumulation_steps": 1,
         "data_root": str(DATA_ROOT),
+        "data_format": args.data_format,
+        "action_semantics": "absolute_world_teleop_arm_pose_absolute_teleop_hand_joints" if args.data_format == "lerobot" else "absolute_model_ee_pose_absolute_sdk_hand_joints",
         "asset_version": ASSET_VERSION,
         "save_interval_updates": 2000,
         "command": command,

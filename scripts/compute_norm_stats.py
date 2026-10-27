@@ -15,6 +15,10 @@ import tyro
 
 import openpi.models.model as _model
 import openpi.shared.normalize as normalize
+from openpi.shared.tianji_lerobot import ACTION_SEMANTICS
+from openpi.shared.tianji_lerobot import SCHEMA_ID
+from openpi.shared.tianji_lerobot import collection_identity
+from openpi.shared.tianji_lerobot import write_json
 import openpi.training.config as _config
 import openpi.training.data_loader as _data_loader
 import openpi.transforms as transforms
@@ -134,8 +138,11 @@ def main(
     num_workers: int | None = None,
     repo_id: str | None = None,
     decode_videos: bool = False,
+    assets_base_dir: str | None = None,
 ):
     config = _config.get_config(config_name)
+    if assets_base_dir is not None:
+        config = dataclasses.replace(config, assets_base_dir=assets_base_dir)
     data_factory = config.data if repo_id is None else dataclasses.replace(config.data, repo_id=repo_id)
     data_config = data_factory.create(config.assets_dirs, config.model)
     num_workers = config.num_workers if num_workers is None else num_workers
@@ -147,7 +154,10 @@ def main(
             data_config, config.model.action_horizon, config.batch_size, max_frames
         )
     else:
-        if data_config.mcap_manifest_path is not None:
+        if data_config.lerobot_collection_path is not None:
+            data_config = dataclasses.replace(data_config, lerobot_decode_images=decode_videos, norm_stats=None)
+            print("Computing LeRobot teleoperation statistics from selected valid training windows only.")
+        elif data_config.mcap_manifest_path is not None:
             print("Computing native MCAP statistics from training episodes only.")
         else:
             _enable_legacy_lerobot_feature_compatibility()
@@ -176,6 +186,17 @@ def main(
     output_path = config.assets_dirs / asset_id
     print(f"Writing stats to: {output_path}")
     normalize.save(output_path, norm_stats)
+    if data_config.lerobot_collection_path is not None:
+        write_json(
+            output_path / "lerobot_profile.json",
+            {
+                "data_schema_id": SCHEMA_ID,
+                "action_semantics": ACTION_SEMANTICS,
+                "dataset_identity": collection_identity(data_config.lerobot_collection_path),
+                "action_horizon": config.model.action_horizon,
+                "rgb_views": list(data_config.lerobot_rgb_views),
+            },
+        )
 
 
 if __name__ == "__main__":
