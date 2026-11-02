@@ -15,8 +15,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-SCHEMA_ID = "tianji_sharpa_lerobot_teleop_v1"
-ACTION_SEMANTICS = "absolute_world_teleop_arm_pose_absolute_teleop_hand_joints"
+SCHEMA_ID = "tianji_sharpa_lerobot_wrist_v1"
+ACTION_SEMANTICS = "absolute_world_teleop_wrist_pose_absolute_teleop_hand_joints"
 SIDES = ("left", "right")
 FINGERS = ("thumb", "index", "middle", "ring", "pinky")
 RGB_KEYS = {
@@ -30,7 +30,7 @@ STATE_KEYS = tuple(
     k for s in SIDES for k in (f"observation.state.{s}_arm_ee_pose", f"observation.state.{s}_hand_joint_pos")
 )
 ARM_KEYS = tuple(f"observation.state.{s}_arm_joint_pos" for s in SIDES)
-ACTION_KEYS = tuple(k for s in SIDES for k in (f"action.{s}_arm_pose", f"action.{s}_hand_joint_pos"))
+ACTION_KEYS = tuple(k for s in SIDES for k in (f"action.{s}_wrist_pose", f"action.{s}_hand_joint_pos"))
 QUALITY_KEYS = (*STATE_KEYS, *ARM_KEYS, *ACTION_KEYS, *RGB_KEYS.values(), *F6_KEYS, *DEFORM_KEYS)
 _VIDEOS = OrderedDict()
 
@@ -114,7 +114,13 @@ def raw_source_times(root, episode_index, report, topic):
     """Read only RXN1 metadata/CDR headers; image and tactile pixel arrays are skipped."""
     metadata = read_json(Path(root) / f"_conversion/source_metadata/{episode_index:06d}.json")
     source = Path("/mnt/data1") / report["source"].removeprefix("oss://ai-dev-data-system1/")
-    stem = metadata["native_streams/manifest.json"][topic]["id"]
+    # Older reports include a revision subdirectory; RAW recordings are now flattened.
+    if not (source / "episode_meta.json").is_file():
+        source = source.parent
+    current = read_json(source / "episode_meta.json")
+    if current["start_unix_ns"] != metadata["episode_meta.json"]["start_unix_ns"]:
+        raise ValueError(f"RAW source is a different recording: {source}")
+    stem = read_json(source / "native_streams/manifest.json")[topic]["id"]
     index = np.frombuffer((source / f"native_streams/{stem}.idx").read_bytes(), dtype="<u8").reshape(-1, 3)
     times = []
     with (source / f"native_streams/{stem}.bin").open("rb") as stream:
@@ -131,7 +137,9 @@ def raw_source_times(root, episode_index, report, topic):
                 stamp = sec * 1_000_000_000 + nano
                 times.append(stamp if stamp > 0 else int(callback_ns))
             else:
-                times.append(int(packet["host_unix_ns"]))
+                # The export uses SDK frame time for tactile pixels; host time is the callback.
+                frame_time = packet.get("data", {}).get("frame", {}).get("ts", 0)
+                times.append(int(frame_time * 1e9) if frame_time > 1e9 else int(packet["host_unix_ns"]))
     return np.sort(np.asarray(times, dtype=np.int64))
 
 
@@ -214,6 +222,8 @@ class LeRobotBatch:
         if not quality_path.is_file():
             raise ValueError(f"Prepare temporal quality masks before training: {self.root}")
         self.quality = read_json(quality_path)
+        if self.quality.get("schema_id") != SCHEMA_ID:
+            raise ValueError(f"Prepare wrist-target temporal quality masks before training: {self.root}")
         if self.quality["source_success"] != read_json(self.root / "_SUCCESS.json"):
             raise ValueError(f"Temporal quality masks need refreshing: {self.root}")
         selection = read_json(self.root / "train_episodes.json")
@@ -234,7 +244,7 @@ class LeRobotBatch:
         states, actions, joints, state_valid, action_valid = [], [], [], [], []
         for side in SIDES:
             state, valid = pose9(values[f"observation.state.{side}_arm_ee_pose"])
-            action, target_valid = pose9(values[f"action.{side}_arm_pose"])
+            action, target_valid = pose9(values[f"action.{side}_wrist_pose"])
             states.extend((state, values[f"observation.state.{side}_hand_joint_pos"]))
             actions.extend((action, values[f"action.{side}_hand_joint_pos"]))
             joints.extend(

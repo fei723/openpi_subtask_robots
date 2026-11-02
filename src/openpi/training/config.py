@@ -747,10 +747,10 @@ _CONFIGS = [
         checkpoint_base_dir=os.environ.get("TIANJI_CHECKPOINT_DIR", str(pathlib.Path.home() / ".cache/openpi/tianji_sharpa/checkpoints")),
         policy_metadata={
             **tianji_sharpa_policy.POLICY_METADATA,
-            "data_schema_id": "tianji_sharpa_lerobot_teleop_v1",
-            "action_semantics": "absolute_world_teleop_arm_pose_absolute_teleop_hand_joints",
+            "data_schema_id": "tianji_sharpa_lerobot_wrist_v1",
+            "action_semantics": "absolute_world_teleop_wrist_pose_absolute_teleop_hand_joints",
             "pose_frame": "world",
-            "end_effectors": ["teleop_left_arm", "teleop_right_arm"],
+            "end_effectors": ["teleop_left_wrist", "teleop_right_wrist"],
             "rgb_views": ["head", "left_wrist", "right_wrist"],
         },
     ),

@@ -134,12 +134,14 @@ def create_torch_dataset(
     """Create a dataset for training."""
     if data_config.lerobot_collection_path is not None:
         from openpi.training.tianji_lerobot_dataset import TianjiLeRobotDataset
-        from openpi.shared.tianji_lerobot import collection_identity
+        from openpi.shared import tianji_lerobot
         from openpi.shared.tianji_lerobot import read_json
 
         if data_config.norm_stats is not None:
             profile = read_json(data_config.lerobot_norm_profile_path)
-            if profile["dataset_identity"] != collection_identity(data_config.lerobot_collection_path):
+            if profile.get("data_schema_id") != tianji_lerobot.SCHEMA_ID:
+                raise ValueError("Recompute normalization for the LeRobot wrist-target label profile")
+            if profile["dataset_identity"] != tianji_lerobot.collection_identity(data_config.lerobot_collection_path):
                 raise ValueError("LeRobot dataset or temporal masks changed; recompute normalization")
             if profile.get("action_horizon") != action_horizon or profile.get("rgb_views") != list(data_config.lerobot_rgb_views):
                 raise ValueError("LeRobot action horizon/RGB inputs changed; recompute normalization")

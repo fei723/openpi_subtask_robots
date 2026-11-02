@@ -31,11 +31,24 @@ def main():
     profile_path = Path(args.checkpoint_dir) / "assets" / asset_id / "input_profile.json"
     if teleop_targets and not profile_path.is_file():
         raise ValueError("LeRobot checkpoint is missing its input profile")
-    rgb_views = tuple(json.loads(profile_path.read_text())["rgb_views"]) if profile_path.exists() else ("head",)
+    profile = json.loads(profile_path.read_text()) if profile_path.exists() else {}
+    rgb_views = tuple(profile.get("rgb_views", ("head",)))
+    metadata = dict(config.policy_metadata)
+    if teleop_targets:
+        label_profile = Path(args.checkpoint_dir) / "assets" / asset_id / "lerobot_profile.json"
+        schema = json.loads(label_profile.read_text())["data_schema_id"]
+        if schema not in {"tianji_sharpa_lerobot_teleop_v1", "tianji_sharpa_lerobot_wrist_v1"}:
+            raise ValueError(f"Unknown LeRobot action schema: {schema}")
+        target = "wrist" if schema == "tianji_sharpa_lerobot_wrist_v1" else "arm"
+        metadata.update(
+            data_schema_id=schema,
+            action_semantics=f"absolute_world_teleop_{target}_pose_absolute_teleop_hand_joints",
+            end_effectors=[f"teleop_left_{target}", f"teleop_right_{target}"],
+        )
     config = dataclasses.replace(
         config,
         data=dataclasses.replace(config.data, rgb_views=rgb_views),
-        policy_metadata={**config.policy_metadata, "rgb_views": list(rgb_views)},
+        policy_metadata={**metadata, "rgb_views": list(rgb_views)},
     )
     policy = create_trained_policy(config, args.checkpoint_dir)
     state = np.zeros(62, dtype=np.float32)

@@ -300,7 +300,7 @@ def main():
         "gradient_accumulation_steps": 1,
         "data_root": str(DATA_ROOT),
         "data_format": args.data_format,
-        "action_semantics": "absolute_world_teleop_arm_pose_absolute_teleop_hand_joints" if args.data_format == "lerobot" else "absolute_model_ee_pose_absolute_sdk_hand_joints",
+        "action_semantics": "absolute_world_teleop_wrist_pose_absolute_teleop_hand_joints" if args.data_format == "lerobot" else "absolute_model_ee_pose_absolute_sdk_hand_joints",
         "asset_version": ASSET_VERSION,
         "save_interval_updates": 2000,
         "command": command,

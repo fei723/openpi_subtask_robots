@@ -12,7 +12,7 @@ from scripts import dlc_run
 from scripts import serve_tianji
 
 
-@pytest.mark.parametrize("teleop", [False, True])
+@pytest.mark.parametrize("teleop", [None, "arm", "wrist"])
 @pytest.mark.parametrize("views", [("head",), ("head", "left_wrist", "right_wrist")])
 def test_checkpoint_saves_view_profile_and_server_uses_it(tmp_path, monkeypatch, views, teleop):
     checkpoint = tmp_path / "checkpoint"
@@ -20,10 +20,15 @@ def test_checkpoint_saves_view_profile_and_server_uses_it(tmp_path, monkeypatch,
     assets.mkdir(parents=True)
     asset_id = "tianji_sharpa_lerobot" if teleop else "tianji_sharpa_mcap"
     profile = tmp_path / "lerobot_profile.json"
-    profile.write_text('{"data_schema_id":"tianji_sharpa_lerobot_teleop_v1"}')
+    profile.write_text(
+        json.dumps({"data_schema_id": f"tianji_sharpa_lerobot_{'wrist' if teleop == 'wrist' else 'teleop'}_v1"})
+    )
     data_config = DataConfig(
-        asset_id=asset_id, mcap_manifest_path=None if teleop else "recording.json", mcap_rgb_views=views,
-        lerobot_collection_path="dataset.json" if teleop else None, lerobot_rgb_views=views,
+        asset_id=asset_id,
+        mcap_manifest_path=None if teleop else "recording.json",
+        mcap_rgb_views=views,
+        lerobot_collection_path="dataset.json" if teleop else None,
+        lerobot_rgb_views=views,
         lerobot_norm_profile_path=str(profile) if teleop else None,
         norm_stats={"state": normalize.NormStats(mean=np.zeros(62), std=np.ones(62))},
     )
@@ -48,9 +53,12 @@ def test_checkpoint_saves_view_profile_and_server_uses_it(tmp_path, monkeypatch,
 
     def create_policy(config, checkpoint_dir):
         assert config.data.rgb_views == views
-        assert (config.name == "pi05_tianji_sharpa_lerobot") == teleop
+        assert (config.name == "pi05_tianji_sharpa_lerobot") == bool(teleop)
         if teleop:
-            assert config.policy_metadata["action_semantics"] == "absolute_world_teleop_arm_pose_absolute_teleop_hand_joints"
+            assert (
+                config.policy_metadata["action_semantics"]
+                == f"absolute_world_teleop_{teleop}_pose_absolute_teleop_hand_joints"
+            )
         observed["config"] = config
 
         def infer(observation):
@@ -80,8 +88,11 @@ def test_openpi_training_child_receives_three_view_data_and_metadata(tmp_path, m
     import scripts.train as trainer
 
     for key, value in {
-        "DLC_LOCAL_RUN": str(tmp_path), "DLC_RUN_ID": "three-view-test", "DLC_TRAIN_STEPS": "10000",
-        "DLC_TRAIN_GPUS": "2", "DLC_TRAIN_BATCH_SIZE": "32",
+        "DLC_LOCAL_RUN": str(tmp_path),
+        "DLC_RUN_ID": "three-view-test",
+        "DLC_TRAIN_STEPS": "10000",
+        "DLC_TRAIN_GPUS": "2",
+        "DLC_TRAIN_BATCH_SIZE": "32",
         "DLC_RGB_VIEWS": '["head", "left_wrist", "right_wrist"]',
     }.items():
         monkeypatch.setenv(key, value)
@@ -90,8 +101,10 @@ def test_openpi_training_child_receives_three_view_data_and_metadata(tmp_path, m
     def train(config):
         assert config.data.rgb_views == ("head", "left_wrist", "right_wrist")
         assert config.policy_metadata["rgb_views"] == list(config.data.rgb_views)
-        assert config.batch_size == 32 and config.fsdp_devices == 2
-        assert config.num_train_steps == 10000 and config.save_interval == 2000
+        assert config.batch_size == 32
+        assert config.fsdp_devices == 2
+        assert config.num_train_steps == 10000
+        assert config.save_interval == 2000
         observed.append(config)
 
     monkeypatch.setattr(trainer, "main", train)
