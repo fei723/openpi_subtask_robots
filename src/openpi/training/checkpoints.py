@@ -102,6 +102,10 @@ def initialize_checkpoint_dir(
 def make_policy_profile(config):
     metadata = dict(config.policy_metadata or {})
     metadata["action_horizon"] = config.model.action_horizon
+    enabled = bool(getattr(config.model, "rtc_enabled", False))
+    metadata.update(rtc_enabled=enabled, rtc_max_delay=config.model.rtc_max_delay if enabled else 0)
+    if metadata.get("training_variant") == "rtc" and not enabled:
+        metadata["training_variant"] = "ordinary"
     metadata.pop("rtc", None)
     if getattr(config.model, "rtc_enabled", False):
         metadata.update(
