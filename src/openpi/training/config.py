@@ -456,14 +456,20 @@ class LeRobotTianjiSharpaDataConfig(DataConfigFactory):
             tianji_schema.load_metadata(self.repo_id)
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
-            repack_transforms=_transforms.Group(inputs=[_transforms.RepackTransform({
-                "observation/state": "observation.state",
-                "observation/image": "observation.images.head",
-                "observation/left_wrist_image": "observation.images.left_hand",
-                "observation/right_wrist_image": "observation.images.right_hand",
-                "actions": "action",
-                "prompt": "prompt",
-            })]),
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "observation/state": "observation.state",
+                            "observation/image": "observation.images.head",
+                            "observation/left_wrist_image": "observation.images.left_hand",
+                            "observation/right_wrist_image": "observation.images.right_hand",
+                            "actions": "action",
+                            "prompt": "prompt",
+                        }
+                    )
+                ]
+            ),
             data_transforms=_transforms.Group(
                 inputs=[tianji_sharpa_policy.TianjiSharpaInputs()],
                 outputs=[tianji_sharpa_policy.TianjiSharpaOutputs()],
@@ -520,7 +526,9 @@ class TianjiLeRobotDataConfig(DataConfigFactory):
             self.create_base_config(assets_dirs, model_config),
             lerobot_collection_path=self.collection_path,
             lerobot_rgb_views=self.rgb_views,
-            lerobot_norm_profile_path=str(assets_dirs / (self.assets.asset_id or self.repo_id) / "lerobot_profile.json"),
+            lerobot_norm_profile_path=str(
+                assets_dirs / (self.assets.asset_id or self.repo_id) / "lerobot_profile.json"
+            ),
             data_transforms=_transforms.Group(
                 inputs=[tianji_sharpa_policy.TianjiSharpaInputs(head_only=self.rgb_views == ("head",))],
                 outputs=[tianji_sharpa_policy.TianjiSharpaOutputs()],
@@ -684,6 +692,8 @@ class TrainConfig:
     num_workers: int = 2
     # Number of train steps (batches) to run.
     num_train_steps: int = 30_000
+    # When set, derive steps/save cadence from the real drop-last loader.
+    num_train_epochs: int | None = None
 
     # How often (in steps) to log training metrics.
     log_interval: int = 100
@@ -727,6 +737,8 @@ class TrainConfig:
         return nnx.All(nnx.Param, nnx.Not(self.freeze_filter))
 
     def __post_init__(self) -> None:
+        if self.num_train_epochs is not None and self.num_train_epochs <= 0:
+            raise ValueError("num_train_epochs must be positive")
         if self.resume and self.overwrite:
             raise ValueError("Cannot resume and overwrite at the same time.")
 
@@ -734,17 +746,56 @@ class TrainConfig:
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
     TrainConfig(
+        name="pi05_tianji_sharpa_lerobot_rtc",
+        model=pi0_config.Pi0Config(
+            pi05=True, action_dim=62, action_horizon=32, max_token_len=512, rtc_enabled=True, rtc_max_delay=16
+        ),
+        data=TianjiLeRobotDataConfig(
+            repo_id="tianji_sharpa_lerobot",
+            assets=AssetsConfig(asset_id="tianji_sharpa_lerobot"),
+            collection_path=os.environ.get(
+                "TIANJI_LEROBOT_COLLECTION", "/mnt/data/zsh/data/TJ_sharpa/lerobot_v002/attach_pipette_tip/dataset.json"
+            ),
+        ),
+        weight_loader=weight_loaders.ActionDimCheckpointWeightLoader(
+            os.environ.get("OPENPI_PRETRAIN_PARAMS", "/mnt/data/zsh/code/model/openpi/pi05_base/params")
+        ),
+        assets_base_dir=os.environ.get("TIANJI_ASSETS_DIR", "./assets"),
+        checkpoint_base_dir=os.environ.get("TIANJI_CHECKPOINT_DIR", "./checkpoints"),
+        num_train_epochs=10,
+        keep_period=1,
+        wandb_enabled=False,
+        lr_schedule=_optimizer.CosineDecaySchedule(warmup_steps=500, peak_lr=5e-5, decay_lr=5e-6),
+        policy_metadata={
+            **tianji_sharpa_policy.POLICY_METADATA,
+            "data_schema_id": "tianji_sharpa_lerobot_wrist_v1",
+            "action_semantics": "absolute_world_teleop_wrist_pose_absolute_teleop_hand_joints",
+            "pose_frame": "world",
+            "end_effectors": ["teleop_left_wrist", "teleop_right_wrist"],
+            "rgb_views": ["head", "left_wrist", "right_wrist"],
+            "training_variant": "rtc",
+            "action_horizon": 32,
+            "rtc_enabled": True,
+            "rtc_max_delay": 16,
+            "rtc": {"mode": "trained", "max_delay": 16, "control_hz": 30},
+        },
+    ),
+    TrainConfig(
         name="pi05_tianji_sharpa_lerobot",
         model=pi0_config.Pi0Config(pi05=True, action_dim=62, action_horizon=50, max_token_len=512),
         data=TianjiLeRobotDataConfig(
             repo_id="tianji_sharpa_lerobot",
             assets=AssetsConfig(asset_id="tianji_sharpa_lerobot"),
-            collection_path=os.environ.get("TIANJI_LEROBOT_COLLECTION", "/mnt/data/zsh/data/TJ_sharpa/lerobot_v002/handover_pipette/dataset.json"),
+            collection_path=os.environ.get(
+                "TIANJI_LEROBOT_COLLECTION", "/mnt/data/zsh/data/TJ_sharpa/lerobot_v002/handover_pipette/dataset.json"
+            ),
         ),
         weight_loader=weight_loaders.ActionDimCheckpointWeightLoader(
             os.environ.get("OPENPI_PRETRAIN_PARAMS", "gs://openpi-assets/checkpoints/pi05_base/params")
         ),
-        checkpoint_base_dir=os.environ.get("TIANJI_CHECKPOINT_DIR", str(pathlib.Path.home() / ".cache/openpi/tianji_sharpa/checkpoints")),
+        checkpoint_base_dir=os.environ.get(
+            "TIANJI_CHECKPOINT_DIR", str(pathlib.Path.home() / ".cache/openpi/tianji_sharpa/checkpoints")
+        ),
         policy_metadata={
             **tianji_sharpa_policy.POLICY_METADATA,
             "data_schema_id": "tianji_sharpa_lerobot_wrist_v1",

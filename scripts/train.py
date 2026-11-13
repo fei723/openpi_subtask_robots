@@ -210,6 +210,9 @@ def main(config: _config.TrainConfig):
     data_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(sharding.DATA_AXIS))
     replicated_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
 
+    data_loader = _data_loader.create_data_loader(config, sharding=data_sharding, shuffle=True)
+    config = resolve_epoch_plan(config, data_loader)
+
     checkpoint_manager, resuming = _checkpoints.initialize_checkpoint_dir(
         config.checkpoint_dir,
         keep_period=config.keep_period,
@@ -218,11 +221,6 @@ def main(config: _config.TrainConfig):
     )
     init_wandb(config, resuming=resuming, enabled=config.wandb_enabled)
 
-    data_loader = _data_loader.create_data_loader(
-        config,
-        sharding=data_sharding,
-        shuffle=True,
-    )
     data_iter = iter(data_loader)
     batch = next(data_iter)
     logging.info(f"Initialized data loader:\n{training_utils.array_tree_to_info(batch)}")
@@ -254,6 +252,7 @@ def main(config: _config.TrainConfig):
         initial=start_step,
         total=config.num_train_steps,
         dynamic_ncols=True,
+        desc="Training",
     )
 
     infos = []
@@ -267,11 +266,17 @@ def main(config: _config.TrainConfig):
             info_str = ", ".join(f"{k}={v:.4f}" for k, v in reduced_info.items())
             pbar.write(f"Step {step}: {info_str}")
             wandb.log(reduced_info, step=step)
+            pbar.set_postfix(
+                loss=f"{float(reduced_info['loss']):.4f}",
+                lr=f"{float(config.lr_schedule.create()(step)):.2e}",
+                step=step,
+                epoch=(step // config.save_interval + 1) if config.num_train_epochs else 0,
+            )
             infos = []
         batch = next(data_iter)
 
         if ((step + 1) % config.save_interval == 0 and step >= start_step) or step == config.num_train_steps - 1:
-            _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step)
+            _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step, training_config=config)
             if os.environ.get("DLC_ARCHIVE_ROOT"):
                 from scripts.dlc_run import archive_checkpoint
 
@@ -280,6 +285,26 @@ def main(config: _config.TrainConfig):
 
     logging.info("Waiting for checkpoint manager to finish")
     checkpoint_manager.wait_until_finished()
+
+
+def resolve_epoch_plan(config, data_loader):
+    if config.num_train_epochs is None:
+        return config
+    steps = len(data_loader)
+    if steps <= 0:
+        raise ValueError("The selected collection has no complete training batches")
+    total = steps * config.num_train_epochs
+    logging.info("Epoch plan: updates_per_epoch=%d, total_updates=%d, epochs=%d", steps, total, config.num_train_epochs)
+    return dataclasses.replace(
+        config,
+        num_train_steps=total,
+        save_interval=steps,
+        # DLC archives each completed epoch before its local predecessor is pruned.
+        keep_period=None if os.environ.get("DLC_ARCHIVE_ROOT") else 1,
+        lr_schedule=dataclasses.replace(
+            config.lr_schedule, warmup_steps=min(config.lr_schedule.warmup_steps, max(0, total - 1)), decay_steps=total
+        ),
+    )
 
 
 if __name__ == "__main__":

@@ -99,13 +99,42 @@ def initialize_checkpoint_dir(
     return mngr, resuming
 
 
+def make_policy_profile(config):
+    metadata = dict(config.policy_metadata or {})
+    metadata["action_horizon"] = config.model.action_horizon
+    metadata.pop("rtc", None)
+    if getattr(config.model, "rtc_enabled", False):
+        metadata.update(
+            training_variant="rtc",
+            rtc_enabled=True,
+            rtc_max_delay=config.model.rtc_max_delay,
+            rtc={"mode": "trained", "max_delay": config.model.rtc_max_delay, "control_hz": 30},
+        )
+    return {
+        "config_name": config.name,
+        "model": dataclasses.asdict(config.model),
+        "policy_metadata": metadata,
+        "initial_pretrained_params_path": getattr(config.weight_loader, "params_path", None),
+        "resume": config.resume,
+        "num_train_epochs": config.num_train_epochs,
+        "num_train_steps": config.num_train_steps,
+        "save_interval": config.save_interval,
+    }
+
+
 def save_state(
     checkpoint_manager: ocp.CheckpointManager,
     state: training_utils.TrainState,
     data_loader: _data_loader.DataLoader,
     step: int,
+    *,
+    training_config=None,
 ):
     def save_assets(directory: epath.Path):
+        if training_config is not None:
+            (directory / "policy_profile.json").write_text(
+                json.dumps(make_policy_profile(training_config), indent=2) + "\n"
+            )
         # Save the normalization stats.
         data_config = data_loader.data_config()
         norm_stats = data_config.norm_stats

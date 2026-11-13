@@ -1,5 +1,33 @@
 # openpi
 
+## Tianji + Sharpa training RTC
+
+云效维护分支：`feat/tianji-sharpa-training-rtc`。使用现有 JAX π0.5 训练链路，输入三路 RGB、
+62维 measured state 和任务文本；动作标签为 LeRobot 的 `action.left_wrist_pose`、
+`action.right_wrist_pose` 及遥操作手部目标。模型 H32，训练逐样本采样 D=0..16 的干净前缀，
+只计算其后缀的 flow loss。逐位置 adaRMS 不改变预训练参数结构。
+
+新实验默认从 `/mnt/data/zsh/code/model/openpi/pi05_base/params` 初始化，重新建立优化器、
+学习率与步数；默认10个实际 loader epoch，每轮保存。每批数据单独计算归一化。
+同一实验断点续训才使用 `--resume`。RTC 配置只支持 `scripts/train.py` 的 JAX 后端。
+
+```bash
+source env.sh
+export PYTHONPATH="$PWD/src:$PWD"
+export TIANJI_LEROBOT_COLLECTION=/path/to/frozen/dataset.json
+export TIANJI_ASSETS_DIR=/mnt/data/zsh/runs/TJ_sharpa/openpi/rtc/assets
+export TIANJI_CHECKPOINT_DIR=/mnt/data/zsh/runs/TJ_sharpa/openpi/rtc/checkpoints
+python scripts/compute_norm_stats.py --config-name pi05_tianji_sharpa_lerobot_rtc --num-workers 0
+python scripts/train.py pi05_tianji_sharpa_lerobot_rtc --exp-name task_rtc --batch-size 64 --fsdp-devices 4
+python scripts/serve_tianji.py --checkpoint-dir /path/to/checkpoint
+```
+
+DLC 上仍将未完成的检查点写本地暂存，按 `DLC_LOCAL_RUN` / `DLC_ARCHIVE_ROOT` 归档已关闭文件。
+外部服务输出始终是 world 坐标下绝对腕部目标和绝对手角；RTC 的模型内部使用当前 state 的相对腕部表示。
+请求可附 `rtc/inference_delay=D`、`rtc/action_prefix=(D,62)`，内容必须是已经承诺执行的绝对目标。
+服务会使用本次 state 重新做相对变换/归一化，并在去噪中固定这 D 步；冷启动可省略两项。
+每个检查点的 `assets/policy_profile.json` 保存模型模式、H/D 和原始初始化路径，服务自动恢复这些参数。
+
 openpi holds open-source models and packages for robotics, published by the [Physical Intelligence team](https://www.physicalintelligence.company/).
 
 Currently, this repo contains three types of models:

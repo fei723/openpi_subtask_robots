@@ -133,9 +133,9 @@ def create_torch_dataset(
 ) -> Dataset:
     """Create a dataset for training."""
     if data_config.lerobot_collection_path is not None:
-        from openpi.training.tianji_lerobot_dataset import TianjiLeRobotDataset
         from openpi.shared import tianji_lerobot
         from openpi.shared.tianji_lerobot import read_json
+        from openpi.training.tianji_lerobot_dataset import TianjiLeRobotDataset
 
         if data_config.norm_stats is not None:
             profile = read_json(data_config.lerobot_norm_profile_path)
@@ -143,18 +143,24 @@ def create_torch_dataset(
                 raise ValueError("Recompute normalization for the LeRobot wrist-target label profile")
             if profile["dataset_identity"] != tianji_lerobot.collection_identity(data_config.lerobot_collection_path):
                 raise ValueError("LeRobot dataset or temporal masks changed; recompute normalization")
-            if profile.get("action_horizon") != action_horizon or profile.get("rgb_views") != list(data_config.lerobot_rgb_views):
+            if profile.get("action_horizon") != action_horizon or profile.get("rgb_views") != list(
+                data_config.lerobot_rgb_views
+            ):
                 raise ValueError("LeRobot action horizon/RGB inputs changed; recompute normalization")
 
         return TianjiLeRobotDataset(
-            data_config.lerobot_collection_path, action_horizon,
-            rgb_views=data_config.lerobot_rgb_views, decode_images=data_config.lerobot_decode_images,
+            data_config.lerobot_collection_path,
+            action_horizon,
+            rgb_views=data_config.lerobot_rgb_views,
+            decode_images=data_config.lerobot_decode_images,
         )
     if data_config.mcap_manifest_path is not None:
         from openpi.training.tianji_mcap_dataset import TianjiMcapDataset
 
         return TianjiMcapDataset(
-            data_config.mcap_manifest_path, action_horizon, fps=data_config.mcap_fps,
+            data_config.mcap_manifest_path,
+            action_horizon,
+            fps=data_config.mcap_fps,
             rgb_views=data_config.mcap_rgb_views,
         )
     repo_id = data_config.repo_id
@@ -488,6 +494,9 @@ class TorchDataLoader:
     def torch_loader(self) -> torch.utils.data.DataLoader:
         return self._data_loader
 
+    def __len__(self):
+        return len(self._data_loader)
+
     def __iter__(self):
         num_items = 0
         while True:
@@ -573,6 +582,9 @@ class DataLoaderImpl(DataLoader):
 
     def data_config(self) -> _config.DataConfig:
         return self._data_config
+
+    def __len__(self):
+        return len(self._data_loader)
 
     def __iter__(self):
         for batch in self._data_loader:

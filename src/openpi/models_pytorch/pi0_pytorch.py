@@ -105,6 +105,8 @@ def make_att_2d_masks(pad_masks, att_masks):
 
 class PI0Pytorch(nn.Module):
     def __init__(self, config):
+        if config.rtc_enabled:
+            raise ValueError("The Tianji RTC implementation uses JAX; run scripts/train.py, not train_pytorch.py")
         super().__init__()
         self.config = config
         self.pi05 = config.pi05

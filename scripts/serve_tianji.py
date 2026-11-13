@@ -21,12 +21,21 @@ def main():
     args = parser.parse_args()
     os.environ.setdefault("OPENPI_DATA_HOME", str(Path(args.checkpoint_dir).resolve().parent))
     os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+    from openpi.models.pi0_config import Pi0Config
     from openpi.policies.policy_config import create_trained_policy
     from openpi.serving.websocket_policy_server import WebsocketPolicyServer
     from openpi.training.config import get_config
 
     teleop_targets = (Path(args.checkpoint_dir) / "assets/tianji_sharpa_lerobot").is_dir()
     config = get_config("pi05_tianji_sharpa_lerobot" if teleop_targets else "pi05_tianji_sharpa_mcap")
+    saved_profile = Path(args.checkpoint_dir) / "assets/policy_profile.json"
+    if saved_profile.exists():
+        saved = json.loads(saved_profile.read_text())
+        config = dataclasses.replace(
+            get_config(saved["config_name"]),
+            model=Pi0Config(**saved["model"]),
+            policy_metadata=saved["policy_metadata"],
+        )
     asset_id = "tianji_sharpa_lerobot" if teleop_targets else "tianji_sharpa_mcap"
     profile_path = Path(args.checkpoint_dir) / "assets" / asset_id / "input_profile.json"
     if teleop_targets and not profile_path.is_file():
@@ -59,10 +68,11 @@ def main():
         key = "observation/image" if view == "head" else f"observation/{view}_image"
         observation[key] = np.zeros((224, 224, 3), dtype=np.uint8)
     output = policy.infer(observation)
-    if output["actions"].shape != (50, 62) or not np.isfinite(output["actions"]).all():
+    horizon = config.model.action_horizon
+    if output["actions"].shape != (horizon, 62) or not np.isfinite(output["actions"]).all():
         raise ValueError("Native-profile warm-up failed")
-    logging.info("Native Tianji warm-up passed: (50,62) absolute actions")
-    metadata = {**policy.metadata, "action_horizon": 50, "control_hz": 30, "head_only": rgb_views == ("head",)}
+    logging.info("Native Tianji warm-up passed: (%d,62) absolute actions", horizon)
+    metadata = {**policy.metadata, "action_horizon": horizon, "control_hz": 30, "head_only": rgb_views == ("head",)}
     WebsocketPolicyServer(policy, args.host, args.port, metadata=metadata).serve_forever()
 
 

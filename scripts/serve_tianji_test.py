@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import sys
 from types import SimpleNamespace
@@ -5,11 +6,46 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+import openpi.policies.policy_config as policy_config
+import openpi.serving.websocket_policy_server as serving
 from openpi.shared import normalize
 from openpi.training import checkpoints
 from openpi.training.config import DataConfig
+from openpi.training.config import get_config
 from scripts import dlc_run
 from scripts import serve_tianji
+
+
+def test_rtc_server_restores_actual_checkpoint_horizon_and_delay(tmp_path, monkeypatch):
+    cfg = get_config("pi05_tianji_sharpa_lerobot_rtc")
+    cfg = dataclasses.replace(cfg, model=dataclasses.replace(cfg.model, action_horizon=8, rtc_max_delay=4))
+    assets = tmp_path / "assets/tianji_sharpa_lerobot"
+    assets.mkdir(parents=True)
+    (assets / "input_profile.json").write_text(json.dumps({"rgb_views": ["head", "left_wrist", "right_wrist"]}))
+    (assets / "lerobot_profile.json").write_text(json.dumps({"data_schema_id": "tianji_sharpa_lerobot_wrist_v1"}))
+    (assets.parent / "policy_profile.json").write_text(json.dumps(checkpoints.make_policy_profile(cfg)))
+    served = []
+
+    def create(config, checkpoint_dir):
+        assert config.model.action_horizon == 8
+        assert config.model.rtc_max_delay == 4
+        assert config.policy_metadata["rtc"]["max_delay"] == 4
+        return SimpleNamespace(
+            metadata=config.policy_metadata, infer=lambda observation: {"actions": np.zeros((8, 62), dtype=np.float32)}
+        )
+
+    class Server:
+        def __init__(self, policy, host, port, *, metadata):
+            assert metadata["action_horizon"] == 8
+
+        def serve_forever(self):
+            served.append(True)
+
+    monkeypatch.setattr(policy_config, "create_trained_policy", create)
+    monkeypatch.setattr(serving, "WebsocketPolicyServer", Server)
+    monkeypatch.setattr(sys, "argv", ["serve_tianji", "--checkpoint-dir", str(tmp_path)])
+    serve_tianji.main()
+    assert served
 
 
 @pytest.mark.parametrize("teleop", [None, "arm", "wrist"])

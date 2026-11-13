@@ -9,6 +9,7 @@ from typing_extensions import override
 
 from openpi.models import model as _model
 from openpi.models import pi0_config
+from openpi.models import rtc
 import openpi.models.gemma as _gemma
 import openpi.models.siglip as _siglip
 from openpi.shared import array_typing as at
@@ -96,6 +97,8 @@ class Pi0(_model.BaseModel):
     def __init__(self, config: pi0_config.Pi0Config, rngs: nnx.Rngs):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.pi05 = config.pi05
+        self.rtc_enabled = config.rtc_enabled
+        self.rtc_max_delay = config.rtc_max_delay
         self.skill_action_loss_mask = config.skill_action_loss_mask
         self.skill_action_index = config.skill_action_index
         self.skill_action_mask_start = config.skill_action_mask_start
@@ -172,12 +175,15 @@ class Pi0(_model.BaseModel):
 
     @at.typecheck
     def embed_suffix(
-        self, obs: _model.Observation, noisy_actions: _model.Actions, timestep: at.Float[at.Array, " b"]
+        self,
+        obs: _model.Observation,
+        noisy_actions: _model.Actions,
+        timestep: at.Float[at.Array, " b"] | at.Float[at.Array, "b ah"],
     ) -> tuple[
         at.Float[at.Array, "b s emb"],
         at.Bool[at.Array, "b s"],
         at.Bool[at.Array, " s"],
-        at.Float[at.Array, "b emb"] | None,
+        at.Float[at.Array, "b emb"] | at.Float[at.Array, "b ah emb"] | None,
     ]:
         input_mask = []
         ar_mask = []
@@ -192,7 +198,9 @@ class Pi0(_model.BaseModel):
 
         action_tokens = self.action_in_proj(noisy_actions)
         # embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
-        time_emb = posemb_sincos(timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0)
+        time_emb = posemb_sincos(
+            timestep.reshape(-1), self.action_in_proj.out_features, min_period=4e-3, max_period=4.0
+        ).reshape(*timestep.shape, self.action_in_proj.out_features)
         if self.pi05:
             # time MLP (for adaRMS)
             time_emb = self.time_mlp_in(time_emb)
@@ -232,6 +240,11 @@ class Pi0(_model.BaseModel):
         time_expanded = time[..., None, None]
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
+        supervised = None
+        if self.rtc_enabled:
+            delay_rng = jax.random.fold_in(time_rng, 1)
+            lengths = jax.random.randint(delay_rng, batch_shape, 0, self.rtc_max_delay + 1)
+            x_t, time, supervised = rtc.training_schedule(actions, noise, time, lengths)
 
         # one big forward pass of prefix + suffix at once
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
@@ -245,7 +258,7 @@ class Pi0(_model.BaseModel):
         )
         v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
-        return reduce_action_loss(
+        loss = reduce_action_loss(
             jnp.square(v_t - u_t),
             actions,
             skill_action_loss_mask=self.skill_action_loss_mask,
@@ -254,6 +267,7 @@ class Pi0(_model.BaseModel):
             skill_action_mask_end=self.skill_action_mask_end,
             skill_action_active_threshold=self.skill_action_active_threshold,
         )
+        return rtc.suffix_loss(loss, supervised) if supervised is not None else loss
 
     @override
     def sample_actions(
@@ -263,6 +277,8 @@ class Pi0(_model.BaseModel):
         *,
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
+        action_prefix: at.Float[at.Array, "b ah ad"] | None = None,
+        prefix_length: int | at.Int[at.Array, " b"] = 0,
     ) -> _model.Actions:
         observation = _model.preprocess_observation(None, observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
@@ -271,6 +287,13 @@ class Pi0(_model.BaseModel):
         batch_size = observation.state.shape[0]
         if noise is None:
             noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
+        if action_prefix is not None and not self.rtc_enabled:
+            raise ValueError("Action prefixes require an RTC model")
+        lengths = jnp.broadcast_to(jnp.asarray(prefix_length), (batch_size,))
+        known = rtc.prefix_mask(lengths, self.action_horizon)[..., None]
+        if action_prefix is None:
+            action_prefix = jnp.zeros_like(noise)
+        noise = jnp.where(known, action_prefix, noise)
 
         # first fill KV cache with a forward pass of the prefix
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
@@ -280,9 +303,10 @@ class Pi0(_model.BaseModel):
 
         def step(carry):
             x_t, time = carry
-            suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
-                observation, x_t, jnp.broadcast_to(time, batch_size)
-            )
+            timestep = jnp.broadcast_to(time, batch_size)
+            if self.rtc_enabled:
+                timestep = jnp.where(known[..., 0], 0.0, timestep[:, None])
+            suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(observation, x_t, timestep)
             # `suffix_attn_mask` is shape (b, suffix_len, suffix_len) indicating how the suffix tokens can attend to each
             # other
             suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
@@ -310,7 +334,8 @@ class Pi0(_model.BaseModel):
             assert prefix_out is None
             v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
-            return x_t + dt * v_t, time + dt
+            updated = x_t + dt * v_t
+            return jnp.where(known, action_prefix, updated), time + dt
 
         def cond(carry):
             x_t, time = carry

@@ -32,6 +32,10 @@ class Pi0Config(_model.BaseModelConfig):
     # This config option is not used directly by the model, but it is read by the ModelTransformFactory.
     discrete_state_input: bool = None  # type: ignore
 
+    # Training-time RTC: clean committed prefix, flow loss on the remaining suffix.
+    rtc_enabled: bool = False
+    rtc_max_delay: int = 16
+
     # Optional conditional action-loss mask for policies that delegate part of
     # the physical action to an atomic skill. When enabled, target skill values
     # above ``skill_action_active_threshold`` mask the half-open action range
@@ -47,6 +51,8 @@ class Pi0Config(_model.BaseModelConfig):
     pytorch_compile_mode: str | None = "max-autotune"
 
     def __post_init__(self):
+        if self.rtc_enabled and (not self.pi05 or not 0 <= self.rtc_max_delay < self.action_horizon):
+            raise ValueError("RTC requires pi05=True and 0 <= rtc_max_delay < action_horizon")
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
         if self.discrete_state_input is None:
