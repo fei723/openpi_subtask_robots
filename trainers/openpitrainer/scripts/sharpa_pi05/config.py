@@ -1,0 +1,114 @@
+"""Tianji + Sharpa training adapter using the framework native OpenPI."""
+
+import dataclasses
+import hashlib
+import json
+from pathlib import Path
+
+import flax.nnx as nnx
+import numpy as np
+from model import SharpaConfig, SharpaWeightLoader
+from openpi import transforms
+from openpi.shared import normalize
+from openpi.training import config as cfg
+from openpi.training.optimizer import CosineDecaySchedule
+from prepare import CAMERAS, DIM
+
+
+@dataclasses.dataclass(frozen=True)
+class Inputs(transforms.DataTransformFn):
+    def __call__(self, data):
+        if np.shape(data["state"])[-1] != DIM:
+            raise ValueError("Expected 58-D state")
+        names = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
+        result = {
+            "image": dict(zip(names, (data["images"][k] for k in CAMERAS), strict=True)),
+            "image_mask": {k: np.True_ for k in names},
+            "state": data["state"],
+        }
+        for key in ("actions", "action_valid", "prompt"):
+            if key in data:
+                result[key] = data[key]
+        return result
+
+
+@dataclasses.dataclass(frozen=True)
+class DataConfig(cfg.DataConfigFactory):
+    def create(self, assets_dirs, model_config):
+        base = self.create_base_config(assets_dirs, model_config)
+        return dataclasses.replace(
+            base,
+            data_transforms=transforms.Group(inputs=[Inputs()]),
+            model_transforms=cfg.ModelTransformFactory()(model_config),
+            use_quantile_norm=True,
+            action_sequence_keys=("actions",),
+            prompt_from_task=False,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class TrainConfig(cfg.TrainConfig):
+    output_dir: str = ""
+
+    @property
+    def checkpoint_dir(self):
+        return Path(self.output_dir).resolve()
+
+
+def build(settings, resume=False, checkpoint=None):
+    model = SharpaConfig(gradient_checkpointing=True)
+    identifier = "sharpa58_q01q99"
+    if checkpoint:
+        asset_root = Path(checkpoint) / "assets"
+    else:
+        source = Path(settings["dataset"]) / "stats.json"
+        raw = json.loads(source.read_text())
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
+        asset_root = Path(settings["output"]).parent / ".assets" / digest
+        stats = {
+            k: normalize.NormStats(
+                mean=np.asarray(v["mean"], dtype=np.float32),
+                std=np.asarray(v["std"], dtype=np.float32),
+                q01=np.asarray(v["q01"], dtype=np.float32),
+                q99=np.asarray(v["q99"], dtype=np.float32),
+            )
+            for k, v in raw.items()
+        }
+        normalize.save(asset_root / identifier, stats)
+    return TrainConfig(
+        name="sharpa_pi05",
+        exp_name=Path(settings["output"]).name,
+        model=model,
+        data=DataConfig(
+            repo_id="sharpa58",
+            assets=cfg.AssetsConfig(assets_dir=str(asset_root), asset_id=identifier),
+        ),
+        # If a crashed run has no committed checkpoint yet, OpenPI falls back
+        # to fresh initialization. Keep the pretrained loader available then.
+        weight_loader=SharpaWeightLoader(str(Path(settings["pretrained"]) / "params")),
+        freeze_filter=nnx.Nothing,
+        batch_size=settings["batch_size"],
+        num_train_steps=settings["steps"],
+        save_interval=settings["save_freq"],
+        keep_period=settings["save_freq"],
+        log_interval=settings.get("log_freq", 10),
+        num_workers=settings.get("workers", 4),
+        seed=settings.get("seed", 42),
+        fsdp_devices=settings.get("fsdp_devices", 2),
+        lr_schedule=CosineDecaySchedule(
+            warmup_steps=min(1000, settings["steps"] - 1),
+            peak_lr=2.5e-5, decay_steps=settings["steps"], decay_lr=2.5e-6,
+        ),
+        ema_decay=0.99,
+        wandb_enabled=False,
+        resume=resume,
+        output_dir=settings["output"],
+        policy_metadata={
+            "robot": "tianji-sharpa",
+            "action_dim": 58,
+            "action_mode": "absolute_joint",
+            "normalization": "q01q99",
+            "rtc_max_delay": 10,
+            "tail": "repeat_last_mask_global_valid_mean",
+        },
+    )

@@ -1,0 +1,130 @@
+> 本分支集成说明见 [INTEGRATION.md](INTEGRATION.md)。本地默认训练 10 个实际 epoch、每轮保存；下面显式指定的 step 示例保留为上游用法。
+
+# OpenpiTrainer
+
+独立的 OpenPI JAX π0.5 监督训练仓库。输入已有的 Tianji 双臂 + Sharpa 双手
+LeRobot v3.0 数据，完成数值缓存、全量微调、trained RTC、保存及续训。
+只支持单服务器，可使用单卡或多卡；不含机器人连接、部署服务、工作流、RL、数据清洗。
+
+## 在现有训练镜像中启动
+
+使用已经配置好依赖的训练镜像，进入镜像的 OpenPI Python 环境：
+
+```bash
+git clone https://github.com/YiPan-ECLab/OpenpiTrainer.git
+cd OpenpiTrainer
+bash scripts/setup_image.sh
+```
+
+安装脚本只把本仓库自带的 OpenPI 和 openpi-client 绑定到当前 Python 环境，
+不重新安装 CUDA/JAX。必须使用随库版本，因为它包含 trained RTC 和训练适配依赖。
+若当前解释器名不是 `python`，设置 `PYTHON=/path/to/python`。
+核心版本为 Python 3.11、JAX 0.5.3、Flax 0.10.2、Orbax 0.11.13、Torch 2.7.1；
+Torch 仅用于数据加载与视频解码，模型训练使用 JAX。详细依赖见上游 `uv.lock`。
+视频默认使用镜像中的 torchcodec，亦可设置 `OPENPI_VIDEO_BACKEND=pyav`。
+
+## 数据要求
+
+数据根目录包含 `meta/info.json`、`meta/tasks.parquet`、
+`meta/episodes/chunk-*/file-*.parquet`、`data/chunk-*/file-*.parquet` 和视频。
+当前入口读取 LeRobot **v3.0**，不是任意机器人数据的自动适配器。
+
+State 与 action 都是 **58 维绝对关节角，单位 rad**，顺序固定：
+
+| 字段后缀 | 维数 | 拼接位置 |
+|---|---:|---|
+| `left_arm_joint_pos` | 7 | 0–6 |
+| `left_hand_joint_pos` | 22 | 7–28 |
+| `right_arm_joint_pos` | 7 | 29–35 |
+| `right_hand_joint_pos` | 22 | 36–57 |
+
+字段前缀分别为 `observation.state.` 和 `action.`。
+三路图像字段是 `observation.images.head_color`、
+`observation.images.left_wrist_color`、`observation.images.right_wrist_color`。
+任务语言来自 `meta/tasks.parquet`；三路 RGB 使用 episode 内的视频偏移与时间戳对齐。
+数据本身须已经符合绝对关节语义，程序不会把相对动作或位姿转换成绝对关节。
+
+## 最短训练流程
+
+下列 `/data/...` 替换为节点上的实际路径。`pi05_base` 是含 `params/` 的原始
+32 维 OpenPI π0.5 base checkpoint；准备数据只读原数据，输出目录必须不存在。
+
+```bash
+python scripts/sharpa_pi05/prepare.py \
+  --sources /data/lerobot/task_a /data/lerobot/task_b \
+  --output /data/prepared/task_ab
+
+python scripts/sharpa_pi05/validate_data.py /data/prepared/task_ab --decode
+
+# 使用一张卡时设为 0，并把 --fsdp-devices 改为 1。
+export CUDA_VISIBLE_DEVICES=0,1
+export WANDB_MODE=disabled TOKENIZERS_PARALLELISM=false
+set -o pipefail
+python -u scripts/sharpa_pi05/train.py \
+  --dataset /data/prepared/task_ab \
+  --pretrained /data/models/pi05_base \
+  --output /data/models/task_ab_run1 \
+  --batch-size 64 --fsdp-devices 2 --workers 4 \
+  --steps 30000 --save-freq 10000 --log-freq 10 \
+  2>&1 | tee train.log
+```
+
+全局 batch 必须整除可见 GPU 数量，FSDP 数必须整除 GPU 数。显存不足时先减小 batch；
+全量微调 π0.5 的显存需求明显高于推理。首次初始化/编译比稳态训练慢。
+首次分词可能下载 PaliGemma tokenizer，可通过 `OPENPI_DATA_HOME` 指定已有缓存。
+
+续训：使用相同数据、base 路径和模型配置、同一 output，添加 `--resume`。
+`--steps` 表示目标总步数，而非追加步数。目录中的数字是实际优化器更新次数。
+续训恢复参数、Adam 状态和 EMA；数据打乱迭代器从头创建，因此不是逐样本严格复现中断点。
+
+## 训练配置与数据流程
+
+1. 逐字段校验 shape、有限值、帧序号、episode 边界、视频路径；拼接成 58 维
+   `state.npy` 和 `actions.npy`，保留任务、时间戳和视频偏移。可合并多个同配置数据集。
+2. 对所有输入数据每一维分别统计 q01/q99/min/max/mean/std。训练默认 **q01/q99**：
+   `(x - q01) / (q99 - q01 + 1e-6) * 2 - 1`。
+   q01/q99 是全部输入帧的真实 1%/99% 分位数，采用线性插值，不平均各源分位数，
+   不把 chunk 重叠或尾部补齐帧重复计入统计。State 与 action 独立统计。
+   保留上游行为：超出分位区间的值可以超出 [-1,1]，不裁剪。
+3. 每帧取未来 50 步 action；episode 尾部不足时重复最后一帧，并通过 mask 排除 padding loss。
+   图片按原视频时间取帧，进入上游缩放、增广；离散 state 与任务文本共同分词，最多 512 tokens。
+4. 全量微调 PaliGemma 2B + Gemma 300M 动作专家；只对 base 的动作输入/输出投影
+   从 32 扩到 58 维，新增投影参数零初始化。其余权重严格匹配。
+5. trained RTC 在训练时随机选 0–10 步 clean prefix，作用于**全部 58 维**。
+   prefix 和 padding 不参与 loss；loss 为全 batch 有效目标元素的 flow-matching MSE。
+6. BF16 计算、激活重算、EMA 0.99。AdamW：β=(0.9,0.95)、ε=1e-8、
+   weight_decay=1e-10、梯度范数裁剪 1；学习率 warmup 1000 步、峰值 2.5e-5，
+   cosine 到第 30000 步降至 2.5e-6。改变总训练步数不会自动改变此 schedule。
+   模型/loss 在 `model.py`，优化配置在 `config.py` 及上游 `training/optimizer.py`。
+
+日志输出 JSON 行：`step`、`loss`、`grad_norm`、`param_norm`、平均每步时间和 ETA。
+当前只有一个 flow-matching loss，无其他辅助 loss 分项。
+数据缓存保存原视频的绝对路径，训练期间必须保持源视频可访问。
+
+## 输出
+
+```text
+run/
+  training_manifest.json
+  10000/
+    params/                  # EMA 参数，原生 Orbax 格式
+    train_state/             # 训练参数、Adam、EMA 等续训状态
+    assets/                  # 58 维归一化值
+    adapter/                 # 重建模型所需 Python 适配文件
+    training_manifest.json  # 完整训练配置和数据契约
+    workbench.json          # 供原框架读取的元数据，不包含部署程序
+  COMPLETE.json             # 所有目标步数完成后生成
+```
+
+保留 checkpoint 元数据便于现有框架识别模型；本仓库本身不会连接机器人。
+`infer.py` 仅用于从数据集取一帧做离线推理检查。
+
+## 验证
+
+```bash
+# 镜像中需有 pytest；CPU 两个逻辑设备用于检查跨设备 loss 归约。
+JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=2 \
+  python -m pytest -q
+```
+
+测试范围及实际验证结果见 [验证说明](docs/VALIDATION.md)。

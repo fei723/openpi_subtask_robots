@@ -1,0 +1,92 @@
+"""Run ten fresh epochs; validate the actual startup batches in the same run."""
+
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+from schedule import training_plan
+
+
+def write(path, value):
+    Path(path).write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+
+
+def main(plan_path):
+    plan_path = Path(plan_path)
+    plan = json.loads(plan_path.read_text())
+    run_root = Path(plan["run_root"])
+    def update(stage, **values):
+        plan.update(training_stage=stage, updated_utc=datetime.now(timezone.utc).isoformat(), **values)
+        write(run_root / "readiness.json", plan)
+    local = Path("/tmp") / plan["run_id"]
+    cache = Path("/dev/shm") / plan["run_id"]
+    local.mkdir(parents=True, exist_ok=False)
+    cache.mkdir(parents=True, exist_ok=False)
+    try:
+        update("hardware_check", status="Running", gpu_preflight_status="pending")
+        hardware = subprocess.check_output([
+            "nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader"
+        ], text=True).strip().splitlines()
+        if len(hardware) != 4 or not all("H20" in line for line in hardware):
+            raise ValueError(f"Expected four H20 GPUs, received {hardware}")
+        update("runtime_setup", hardware=hardware)
+        shutil.copytree(run_root / "prepared_data", cache / "dataset")
+        tokenizer = cache / "assets/big_vision/paligemma_tokenizer.model"
+        tokenizer.parent.mkdir(parents=True)
+        shutil.copyfile(plan["tokenizer"], tokenizer)
+        os.environ.update(OPENPI_DATA_HOME=str(cache / "assets"),
+                          JAX_CACHE_DIR=str(local / "jax-cache"), OPENPI_VIDEO_BACKEND="pyav")
+        actual = training_plan(cache / "dataset", plan["batch_size"], plan["epochs"])
+        for key in ("training_anchors", "episodes", "steps_per_epoch", "steps", "save_freq"):
+            if actual[key] != plan[key]:
+                raise ValueError(f"Runtime data plan changed for {key}: {actual[key]} != {plan[key]}")
+        command = [sys.executable, "-u", str(Path(__file__).with_name("train.py")),
+                   "--dataset", str(cache / "dataset"), "--pretrained", plan["pretrained"],
+                   "--batch-size", str(plan["batch_size"]), "--epochs", str(plan["epochs"]),
+                   "--fsdp-devices", "4", "--workers", "4", "--seed", "42", "--log-freq", "10"]
+        (run_root / "logs").mkdir(exist_ok=True)
+        def run(stage, extra):
+            metrics = []
+            with (run_root / "logs" / f"{stage}.log").open("w", buffering=1) as log:
+                process = subprocess.Popen(command + extra, stdout=subprocess.PIPE,
+                                           stderr=subprocess.STDOUT, text=True, bufsize=1)
+                for line in process.stdout:
+                    print(line, end="", flush=True)
+                    log.write(line)
+                    if line.startswith("{"):
+                        row = json.loads(line)
+                        if "loss" in row and "step" in row:
+                            metrics.append(row)
+                            if stage == "formal":
+                                update("training", formal_startup_validation_status="passed_actual_training",
+                                       completed_optimizer_updates=row["step"], completed_epochs=row["epoch"])
+                    elif line.startswith("CHECKPOINT_ARCHIVED ") and stage == "formal":
+                        row = json.loads(line.removeprefix("CHECKPOINT_ARCHIVED "))
+                        update("training", latest_archived_checkpoint=row["path"], saved_completed_epochs=row["epoch"])
+                code = process.wait()
+                if code:
+                    raise subprocess.CalledProcessError(code, command + extra)
+            return metrics
+        # The first real batches exercise strict base loading, full-batch forward,
+        # backward and optimizer updates. train.py checks every metric for finiteness.
+        # Continue the same run: no redundant model initialization or GPU preflight job.
+        update("formal_initialization", gpu_preflight_status="integrated_actual_startup")
+        run("formal", ["--output", str(local / "checkpoints"), "--archive", str(run_root)])
+        latest = json.loads((run_root / "latest_checkpoint.json").read_text())
+        if latest["step"] != plan["steps"] or latest["epoch"] != 10:
+            raise ValueError("Final archive does not contain all ten epochs")
+        update("completed", status="Succeeded", completed_optimizer_updates=plan["steps"], completed_epochs=10)
+    except BaseException as error:
+        update(plan.get("training_stage", "failed"), status="Failed", error=repr(error))
+        raise
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plan", required=True)
+    main(parser.parse_args().plan)

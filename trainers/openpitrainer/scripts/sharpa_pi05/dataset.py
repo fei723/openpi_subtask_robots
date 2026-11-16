@@ -1,0 +1,95 @@
+"""Read validated numeric caches and three original RGB videos."""
+
+import json
+from pathlib import Path
+
+import numpy as np
+from prepare import CAMERAS, DIM, FIELDS
+
+
+class SharpaDataset:
+    def __init__(self, root, horizon=50):
+        self.root = Path(root)
+        self.horizon = horizon
+        self.meta = json.loads((self.root / "metadata.json").read_text())
+        expected_fields = [list(item) for item in FIELDS]
+        if (
+            self.meta.get("action_dim") != DIM
+            or self.meta.get("fields") != expected_fields
+            or self.meta.get("cameras") != list(CAMERAS)
+            or self.meta.get("action_mode") != "absolute_joint"
+        ):
+            raise ValueError(
+                "Dataset does not match Tianji arms + Sharpa hands (58 absolute joints)"
+            )
+        self._open()
+
+    def _open(self):
+        for key in ("state", "actions", "timestamp", "episode", "task", "anchors", "target_end"):
+            setattr(self, key, np.load(self.root / (key + ".npy"), mmap_mode="r"))
+
+    def __getstate__(self):
+        return {"root": self.root, "horizon": self.horizon, "meta": self.meta}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._open()
+
+    def __len__(self):
+        return len(self.anchors)
+
+    def chunk(self, index):
+        index = int(self.anchors[index])
+        end = int(self.target_end[index])
+        indices = np.arange(index, index + self.horizon)
+        return self.actions[np.minimum(indices, end - 1)].copy(), indices < end
+
+    def __getitem__(self, index):
+        import os
+
+        from lerobot.common.datasets.video_utils import decode_video_frames
+
+        actions, valid = self.chunk(index)
+        index = int(self.anchors[index])
+        episode = self.meta["episodes"][int(self.episode[index])]
+        images = {}
+        for camera in CAMERAS:
+            video = episode["videos"][camera]
+            frame = decode_video_frames(
+                Path(video["path"]),
+                [float(self.timestamp[index]) + video["offset"]],
+                tolerance_s=0.51 / episode["fps"],
+                backend=os.getenv("OPENPI_VIDEO_BACKEND", "torchcodec"),
+            )[0]
+            # Decoder returns RGB CHW float [0,1]; native OpenPI resizes below.
+            images[camera] = np.clip(np.asarray(frame).transpose(1, 2, 0) * 255, 0, 255).astype(
+                np.uint8
+            )
+        return {
+            "images": images,
+            "state": self.state[index].copy(),
+            "actions": actions,
+            "action_valid": valid,
+            "prompt": self.meta["tasks"][int(self.task[index])],
+        }
+
+
+def install_loader(root):
+    from model import SharpaObservation
+    from openpi.models.model import Observation
+    from openpi.training import data_loader
+
+    def factory(_data_config, action_horizon, _model_config):
+        return SharpaDataset(root, action_horizon)
+
+    class Loader(data_loader.DataLoaderImpl):
+        def __iter__(self):
+            for batch in self._data_loader:
+                obs = Observation.from_dict(batch)
+                yield (
+                    SharpaObservation(**vars(obs), action_valid=batch["action_valid"]),
+                    batch["actions"],
+                )
+
+    data_loader.create_torch_dataset = factory
+    data_loader.DataLoaderImpl = Loader

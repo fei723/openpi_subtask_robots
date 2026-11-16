@@ -1,0 +1,230 @@
+"""Sharpa pi05 training, exact optimizer-step checkpoint names."""
+
+import argparse
+import dataclasses
+import functools
+import importlib.util
+import json
+import os
+import shutil
+import time
+from pathlib import Path
+
+
+def vendor_module():
+    path = Path(__file__).resolve().parents[2] / "vendor/openpi/scripts/train.py"
+    spec = importlib.util.spec_from_file_location("vendor_train", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def write_deployment_metadata(checkpoint, manifest):
+    from workbench_export import write_workbench_export
+
+    (checkpoint / "training_manifest.json").write_text(json.dumps(manifest, indent=2))
+    adapter = checkpoint / "adapter"
+    adapter.mkdir(exist_ok=True)
+    for name in ("config.py", "model.py", "prepare.py", "dataset.py", "infer.py"):
+        shutil.copy2(Path(__file__).with_name(name), adapter / name)
+    write_workbench_export(checkpoint, manifest)
+
+
+def run(settings, resume):
+    import jax
+    import numpy as np
+    from checkpoint_io import initialize_checkpoint_dir, save_state
+    from config import build
+    from dataset import install_loader
+    from openpi.training import checkpoints, data_loader, sharding
+    from prepare import CAMERAS, FIELDS
+    from workbench_export import dataset_contract
+
+    from schedule import training_plan
+
+    settings = dict(settings)
+    plan = training_plan(settings["dataset"], settings["batch_size"], settings.get("epochs", 10))
+    settings.setdefault("steps_per_epoch", plan["steps_per_epoch"])
+    if settings.get("steps") is None:
+        settings["steps"] = plan["steps"]
+    if settings.get("save_freq") is None:
+        settings["save_freq"] = plan["save_freq"]
+    if settings["steps"] < 1 or settings["save_freq"] < 1:
+        raise ValueError("Positive update/save counts required")
+    print("TRAINING_PLAN " + json.dumps({**plan, "actual_steps": settings["steps"]}), flush=True)
+    config = build(settings, resume)
+    install_loader(settings["dataset"])
+    vendor = vendor_module()
+    vendor.init_logging()
+    if config.batch_size % jax.device_count():
+        raise ValueError("Global batch must divide device count")
+    jax.config.update(
+        "jax_compilation_cache_dir",
+        os.environ.get("JAX_CACHE_DIR", str(Path.home() / ".cache/openpi-trainer/jax")),
+    )
+    mesh = sharding.make_mesh(config.fsdp_devices)
+    data_shard = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(sharding.DATA_AXIS))
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    manager, resuming = initialize_checkpoint_dir(
+        config.checkpoint_dir,
+        keep_period=config.keep_period,
+        overwrite=False,
+        resume=resume,
+    )
+    manifest = {
+        "version": 1,
+        "settings": settings,
+        "model": dataclasses.asdict(config.model),
+        "fields": FIELDS,
+        "cameras": CAMERAS,
+        "normalization": "q01q99",
+        "finetune": "full_model",
+        "loss": "sum(valid non-RTC-prefix squared errors)/(valid actions*58)",
+        "tail": "repeat last action, exclude padded targets",
+        "optimizer": dataclasses.asdict(config.optimizer),
+        "lr_schedule": dataclasses.asdict(config.lr_schedule),
+        "ema_decay": config.ema_decay,
+        "deployment_params": "EMA",
+        "checkpoint_steps": "actual optimizer updates",
+        "dataset": dataset_contract(settings["dataset"]),
+    }
+    (config.checkpoint_dir / "training_manifest.json").write_text(json.dumps(manifest, indent=2))
+    loader = data_loader.create_data_loader(config, sharding=data_shard, shuffle=True)
+    actual_steps = len(loader._data_loader.torch_loader)
+    if actual_steps != plan["steps_per_epoch"]:
+        raise ValueError(f"Loader length {actual_steps} != planned {plan['steps_per_epoch']}")
+    iterator = iter(loader)
+    batch = next(iterator)
+    train_rng, init_rng = jax.random.split(jax.random.key(config.seed))
+    print(
+        "INITIALIZING_FULL_MODEL "
+        + json.dumps({"devices": [str(d) for d in jax.devices()], "batch": config.batch_size}),
+        flush=True,
+    )
+    state, state_shard = vendor.init_train_state(config, init_rng, mesh, resume=resuming)
+    if resuming:
+        state = checkpoints.restore_state(manager, state, loader)
+    jax.block_until_ready(state)
+    # Initialization has a different large executable from the train step.
+    # Release its caches before allocating the gradient/update workspace.
+    import gc
+
+    gc.collect()
+    jax.clear_caches()
+    gc.collect()
+    print(
+        "INITIALIZED_MEMORY " + json.dumps({str(d): d.memory_stats() for d in jax.devices()}),
+        flush=True,
+    )
+    step_fn = jax.jit(
+        functools.partial(vendor.train_step, config),
+        in_shardings=(replicated, state_shard, data_shard),
+        out_shardings=(state_shard, replicated),
+        donate_argnums=(1,),
+    )
+    start = int(state.step)
+    tick = time.monotonic()
+    for step in range(start + 1, config.num_train_steps + 1):
+        with sharding.set_mesh(mesh):
+            state, info = step_fn(train_rng, state, batch)
+        jax.block_until_ready(info)
+        metrics = {k: float(v) for k, v in jax.device_get(info).items()}
+        if not all(np.isfinite(v) for v in metrics.values()):
+            raise FloatingPointError(f"Nonfinite metrics at {step}: {metrics}")
+        if step <= start + 3 or step % config.log_interval == 0:
+            elapsed = time.monotonic() - tick
+            rate = elapsed / (step - start)
+            print(
+                json.dumps(
+                    {
+                        "step": step,
+                        "total": config.num_train_steps,
+                        "epoch": step / plan["steps_per_epoch"],
+                        "steps_per_epoch": plan["steps_per_epoch"],
+                        "total_epochs": settings.get("epochs", 10),
+                        **metrics,
+                        "avg_seconds_per_step": rate,
+                        "eta_hours": rate * (config.num_train_steps - step) / 3600,
+                    }
+                ),
+                flush=True,
+            )
+        if settings.get("save_checkpoint", True) and (
+            step % config.save_interval == 0 or step == config.num_train_steps
+        ):
+            # Wait for enough host RAM before staging a full optimizer state.
+            minimum = settings.get("checkpoint_min_free_gib", 0)
+            if minimum:
+                import ctypes
+                import gc
+
+                gc.collect()
+                ctypes.CDLL(None).malloc_trim(0)
+                while True:
+                    available = next(
+                        int(line.split()[1]) * 1024
+                        for line in Path("/proc/meminfo").read_text().splitlines()
+                        if line.startswith("MemAvailable:")
+                    )
+                    if available >= minimum * 2**30:
+                        break
+                    print(
+                        f"WAIT_CHECKPOINT_RAM available_GiB={available / 2**30:.1f} required_GiB={minimum}",
+                        flush=True,
+                    )
+                    time.sleep(10)
+            save_state(manager, state, loader, step, keep_period=config.keep_period)
+            manager.wait_until_finished()
+            write_deployment_metadata(config.checkpoint_dir / str(step), manifest)
+            print(f"CHECKPOINT_COMMITTED step={step}", flush=True)
+            if settings.get("archive"):
+                from archive import archive_checkpoint
+                archive_checkpoint(config.checkpoint_dir / str(step), settings["archive"],
+                                   completed_step=step, steps_per_epoch=plan["steps_per_epoch"])
+                # Every epoch remains on OSS; retain just the latest local full state.
+                for old in manager.all_steps():
+                    if old != step:
+                        manager.delete(old)
+                manager.wait_until_finished()
+        if step < config.num_train_steps:
+            batch = next(iterator)
+    manager.wait_until_finished()
+    if settings.get("save_checkpoint", True):
+        # A restart after committing the final state but before writing the
+        # export metadata must still publish a complete deployment package.
+        write_deployment_metadata(config.checkpoint_dir / str(int(state.step)), manifest)
+        marker = config.checkpoint_dir / "COMPLETE.tmp"
+        marker.write_text(
+            json.dumps(
+                {
+                    "step": int(state.step),
+                    "checkpoint": str(config.checkpoint_dir / str(int(state.step))),
+                    "time": time.time(),
+                }
+            )
+        )
+        marker.replace(config.checkpoint_dir / "COMPLETE.json")
+    print("TRAINING_COMPLETE", flush=True)
+    manager.close()
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--dataset", required=True)
+    p.add_argument("--pretrained", required=True)
+    p.add_argument("--output", required=True)
+    p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--epochs", type=int, default=10)
+    p.add_argument("--steps", type=int, help="Explicit update override, e.g. GPU preflight")
+    p.add_argument("--save-freq", type=int, help="Defaults to every actual epoch")
+    p.add_argument("--archive", help="OSS-mounted archive directory; saves local Orbax files first")
+    p.add_argument("--log-freq", type=int, default=10)
+    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--fsdp-devices", type=int, default=4)
+    p.add_argument("--resume", action="store_true")
+    p.add_argument("--save-checkpoint", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--checkpoint-min-free-gib", type=float, default=0)
+    args = vars(p.parse_args())
+    resume = args.pop("resume")
+    run(args, resume)
