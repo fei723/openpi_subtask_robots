@@ -20,6 +20,7 @@ def main(plan_path):
     plan_path = Path(plan_path)
     plan = json.loads(plan_path.read_text())
     plan["job_id"] = os.environ.get("DLC_JOB_ID", plan.get("job_id"))
+    gpus = int(plan["gpus"])
     run_root = Path(plan["run_root"])
     def update(stage, **values):
         plan.update(training_stage=stage, updated_utc=datetime.now(timezone.utc).isoformat(), **values)
@@ -33,8 +34,8 @@ def main(plan_path):
         hardware = subprocess.check_output([
             "nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader"
         ], text=True).strip().splitlines()
-        if len(hardware) != 4 or not all("H20" in line for line in hardware):
-            raise ValueError(f"Expected four H20 GPUs, received {hardware}")
+        if len(hardware) != gpus or not all("H20" in line for line in hardware):
+            raise ValueError(f"Expected {gpus} H20 GPUs, received {hardware}")
         update("runtime_setup", hardware=hardware)
         shutil.copytree(run_root / "prepared_data", cache / "dataset")
         tokenizer = cache / "assets/big_vision/paligemma_tokenizer.model"
@@ -49,7 +50,7 @@ def main(plan_path):
         command = [sys.executable, "-u", str(Path(__file__).with_name("train.py")),
                    "--dataset", str(cache / "dataset"), "--pretrained", plan["pretrained"],
                    "--batch-size", str(plan["batch_size"]), "--epochs", str(plan["epochs"]),
-                   "--fsdp-devices", "4", "--workers", "4", "--seed", "42", "--log-freq", "10"]
+                   "--fsdp-devices", str(gpus), "--workers", "4", "--seed", "42", "--log-freq", "10"]
         (run_root / "logs").mkdir(exist_ok=True)
         def run(stage, extra):
             metrics = []
