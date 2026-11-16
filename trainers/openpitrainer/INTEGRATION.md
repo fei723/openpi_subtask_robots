@@ -35,3 +35,5 @@ forward/backward/optimizer behavior, then continue directly. No duplicate GPU
 smoke job or repeated model initialization is required.
 Closed native Orbax checkpoint files are archived to OSS after every epoch.
 The archived step directory is the number of completed optimizer updates.
+Shuffling uses seed+epoch. Resuming this variant restores the next data batch
+from the optimizer update count, without decoding previous epochs again.

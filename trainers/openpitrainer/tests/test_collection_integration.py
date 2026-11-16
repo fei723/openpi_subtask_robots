@@ -3,7 +3,7 @@ import json
 import numpy as np
 import pytest
 
-from dataset import SharpaDataset
+from dataset import EpochSampler, SharpaDataset
 from prepare import prepare
 from schedule import training_plan
 from test_data_pipeline import make_source
@@ -50,3 +50,21 @@ def test_noncontiguous_episode_selection_keeps_video_times(tmp_path):
     np.testing.assert_allclose(ds.timestamp[:3], [0, .1, .2])
     assert ds.meta["episodes"][0]["videos"]["head_color"]["offset"] == .1
     assert ds.chunk(2)[1].sum() == 1 and ds.chunk(3)[1].sum() == 4
+
+
+def test_resume_reads_the_next_batch_instead_of_replaying_first_epoch():
+    import torch
+
+    def batches(sampler, count):
+        loader = torch.utils.data.DataLoader(range(11), batch_size=4, sampler=sampler, drop_last=True)
+        result = []
+        while len(result) < count:
+            result.extend(batch.tolist() for batch in loader)
+        return result[:count]
+
+    continuous = batches(EpochSampler(11, 4, 42), 12)
+    for completed in (0, 1, 2, 3, 7):
+        resumed = EpochSampler(11, 4, 42)
+        resumed.seek(completed)
+        assert batches(resumed, 12 - completed) == continuous[completed:]
+    assert continuous[:2] != continuous[2:4], "Epochs must reshuffle"

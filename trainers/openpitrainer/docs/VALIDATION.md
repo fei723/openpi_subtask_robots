@@ -43,3 +43,12 @@ JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=2 \
 
 `inspect_model.py` 固定 batch=64、FSDP=2；`--compile` 会实际编译此规模计算图，
 应仅在有足够资源时额外使用。常规训练入口的 batch/FSDP 可以通过 CLI 设置。
+# 本地集成审查（2026-11-17）
+
+修复了断点恢复后数据迭代器从第一轮重新开始的问题。新增确定性的 epoch
+shuffle 和按已完成更新定位下一批的机制，回归覆盖轮内恢复、跨轮及 drop-last。
+三项数据集集成测试、五项 RTC 合约测试（含两个 CPU 设备的全局 loss 归一化）通过。
+真实任务3已通过 batch64 的完整读取/变换：state64×58、action64×50×58、
+三路224×224 RGB、有效目标位均正确且数值有限。任务3/4提示语及每轮步数正确。
+审查时两个四卡 DLC 任务均在排队；尚未验证完整模型在目标 GPU 上的训练。
+

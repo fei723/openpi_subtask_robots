@@ -19,6 +19,7 @@ def write(path, value):
 def main(plan_path):
     plan_path = Path(plan_path)
     plan = json.loads(plan_path.read_text())
+    plan["job_id"] = os.environ.get("DLC_JOB_ID", plan.get("job_id"))
     run_root = Path(plan["run_root"])
     def update(stage, **values):
         plan.update(training_stage=stage, updated_utc=datetime.now(timezone.utc).isoformat(), **values)
@@ -64,6 +65,7 @@ def main(plan_path):
                             metrics.append(row)
                             if stage == "formal":
                                 update("training", formal_startup_validation_status="passed_actual_training",
+                                       gpu_preflight_status="passed_actual_training",
                                        completed_optimizer_updates=row["step"], completed_epochs=row["epoch"])
                     elif line.startswith("CHECKPOINT_ARCHIVED ") and stage == "formal":
                         row = json.loads(line.removeprefix("CHECKPOINT_ARCHIVED "))

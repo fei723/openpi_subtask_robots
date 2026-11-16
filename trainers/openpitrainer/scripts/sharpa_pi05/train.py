@@ -86,6 +86,7 @@ def run(settings, resume):
         "ema_decay": config.ema_decay,
         "deployment_params": "EMA",
         "checkpoint_steps": "actual optimizer updates",
+        "data_order": {"sampler": "epoch_seed_v1", "seed": config.seed, "resume_cursor": "state.step"},
         "dataset": dataset_contract(settings["dataset"]),
     }
     (config.checkpoint_dir / "training_manifest.json").write_text(json.dumps(manifest, indent=2))
@@ -93,6 +94,8 @@ def run(settings, resume):
     actual_steps = len(loader._data_loader.torch_loader)
     if actual_steps != plan["steps_per_epoch"]:
         raise ValueError(f"Loader length {actual_steps} != planned {plan['steps_per_epoch']}")
+    if resuming:
+        loader.seek(manager.latest_step())
     iterator = iter(loader)
     batch = next(iterator)
     train_rng, init_rng = jax.random.split(jax.random.key(config.seed))

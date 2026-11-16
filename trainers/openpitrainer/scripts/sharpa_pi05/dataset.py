@@ -7,6 +7,32 @@ import numpy as np
 from prepare import CAMERAS, DIM, FIELDS
 
 
+class EpochSampler:
+    """Reconstruct an epoch's shuffle without decoding already consumed batches."""
+
+    def __init__(self, size, batch_size, seed):
+        self.size, self.batch_size, self.seed = size, batch_size, seed
+        self.seek(0)
+
+    def seek(self, completed_steps):
+        steps_per_epoch = self.size // self.batch_size
+        self.epoch, offset = divmod(completed_steps, steps_per_epoch)
+        self.offset = offset * self.batch_size
+
+    def __len__(self):
+        return self.size
+
+    def __iter__(self):
+        import torch
+
+        generator = torch.Generator().manual_seed(self.seed + self.epoch)
+        indices = torch.randperm(self.size, generator=generator).tolist()
+        offset = self.offset
+        self.epoch += 1
+        self.offset = 0
+        return iter(indices[offset:])
+
+
 class SharpaDataset:
     def __init__(self, root, horizon=50):
         self.root = Path(root)
@@ -83,6 +109,32 @@ def install_loader(root):
         return SharpaDataset(root, action_horizon)
 
     class Loader(data_loader.DataLoaderImpl):
+        def __init__(self, data_config, wrapped):
+            import torch
+
+            super().__init__(data_config, wrapped)
+            previous = wrapped.torch_loader
+            self._sampler = EpochSampler(
+                len(previous.dataset), previous.batch_size, previous.generator.initial_seed()
+            )
+            # Reuse the native transforms, collation, workers and global batch.
+            # Per-epoch seeds make the exact next batch recoverable from state.step.
+            wrapped._data_loader = torch.utils.data.DataLoader(
+                previous.dataset,
+                batch_size=previous.batch_size,
+                sampler=self._sampler,
+                num_workers=previous.num_workers,
+                multiprocessing_context=previous.multiprocessing_context,
+                persistent_workers=previous.persistent_workers,
+                collate_fn=previous.collate_fn,
+                worker_init_fn=previous.worker_init_fn,
+                drop_last=True,
+                generator=previous.generator,
+            )
+
+        def seek(self, completed_steps):
+            self._sampler.seek(completed_steps)
+
         def __iter__(self):
             for batch in self._data_loader:
                 obs = Observation.from_dict(batch)
