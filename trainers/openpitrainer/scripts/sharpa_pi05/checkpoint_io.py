@@ -40,6 +40,30 @@ def initialize_checkpoint_dir(directory, *, keep_period, overwrite, resume):
     return manager, bool(resume and manager.all_steps())
 
 
+def restore_state(manager, state, loader, state_sharding):
+    """Restore Adam/model/EMA into the new mesh, rather than the saved device mesh."""
+    del loader
+    with at.disable_typechecking():
+        train_state, params = native._split_params(state)
+        train_sharding, param_sharding = native._split_params(state_sharding)
+        result = manager.restore(
+            manager.latest_step(),
+            args=ocp.args.Composite(
+                train_state=ocp.args.PyTreeRestore(
+                    train_state,
+                    restore_args=ocp.checkpoint_utils.construct_restore_args(train_state, sharding_tree=train_sharding),
+                ),
+                params=ocp.args.PyTreeRestore(
+                    {"params": params},
+                    restore_args=ocp.checkpoint_utils.construct_restore_args(
+                        {"params": params}, sharding_tree={"params": param_sharding},
+                    ),
+                ),
+            )
+        )
+    return native._merge_params(result["train_state"], result["params"])
+
+
 def save_state(manager, state, loader, step, *, keep_period):
     """Write optimizer state then EMA parameters, atomically publishing both.
 

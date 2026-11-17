@@ -5,7 +5,8 @@ from pathlib import Path
 import shutil
 
 
-def archive_checkpoint(checkpoint, archive, *, completed_step, steps_per_epoch):
+def archive_checkpoint(checkpoint, archive, *, completed_step, steps_per_epoch,
+                       resume_completed_epochs=0, resume_completed_updates=0):
     source, archive = Path(checkpoint), Path(archive)
     target = archive / "checkpoints" / str(completed_step)
     files = [p for p in source.rglob("*") if p.is_file()]
@@ -23,7 +24,8 @@ def archive_checkpoint(checkpoint, archive, *, completed_step, steps_per_epoch):
     for name in ("params/_METADATA", "train_state/_METADATA", "training_manifest.json", "workbench.json"):
         if not (target / name).is_file():
             raise FileNotFoundError(target / name)
-    marker = dict(step=completed_step, epoch=completed_step / steps_per_epoch,
+    marker = dict(step=completed_step,
+                  epoch=resume_completed_epochs + (completed_step - resume_completed_updates) / steps_per_epoch,
                   path=str(target), files=copied)
     (target / "archive_complete.json").write_text(json.dumps(marker, indent=2))
     (archive / "latest_checkpoint.json").write_text(json.dumps(marker, indent=2))

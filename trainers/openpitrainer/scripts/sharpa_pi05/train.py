@@ -25,7 +25,7 @@ def write_deployment_metadata(checkpoint, manifest):
     (checkpoint / "training_manifest.json").write_text(json.dumps(manifest, indent=2))
     adapter = checkpoint / "adapter"
     adapter.mkdir(exist_ok=True)
-    for name in ("config.py", "model.py", "prepare.py", "dataset.py", "infer.py"):
+    for name in ("config.py", "model.py", "prepare.py", "dataset.py", "infer.py", "epoch_schedule.py"):
         shutil.copy2(Path(__file__).with_name(name), adapter / name)
     write_workbench_export(checkpoint, manifest)
 
@@ -33,17 +33,20 @@ def write_deployment_metadata(checkpoint, manifest):
 def run(settings, resume):
     import jax
     import numpy as np
-    from checkpoint_io import initialize_checkpoint_dir, save_state
+    from checkpoint_io import initialize_checkpoint_dir, save_state, restore_state
     from config import build
     from dataset import install_loader
-    from openpi.training import checkpoints, data_loader, sharding
+    from openpi.training import data_loader, sharding
+    from epoch_schedule import epoch_at, data_cursor
     from prepare import CAMERAS, FIELDS
     from workbench_export import dataset_contract
 
     from schedule import training_plan
 
     settings = dict(settings)
-    plan = training_plan(settings["dataset"], settings["batch_size"], settings.get("epochs", 10))
+    plan = training_plan(settings["dataset"], settings["batch_size"], settings.get("epochs", 10),
+                         resume_completed_epochs=settings.get("resume_completed_epochs", 0),
+                         resume_completed_updates=settings.get("resume_completed_updates", 0))
     settings.setdefault("steps_per_epoch", plan["steps_per_epoch"])
     if settings.get("steps") is None:
         settings["steps"] = plan["steps"]
@@ -71,6 +74,8 @@ def run(settings, resume):
         overwrite=False,
         resume=resume,
     )
+    if settings.get("resume_completed_updates", 0) and not resuming:
+        raise FileNotFoundError("Migration requires the saved full optimizer/EMA checkpoint")
     manifest = {
         "version": 1,
         "settings": settings,
@@ -95,7 +100,7 @@ def run(settings, resume):
     if actual_steps != plan["steps_per_epoch"]:
         raise ValueError(f"Loader length {actual_steps} != planned {plan['steps_per_epoch']}")
     if resuming:
-        loader.seek(manager.latest_step())
+        loader.seek(data_cursor(settings, manager.latest_step(), plan["steps_per_epoch"]))
     iterator = iter(loader)
     batch = next(iterator)
     train_rng, init_rng = jax.random.split(jax.random.key(config.seed))
@@ -106,7 +111,9 @@ def run(settings, resume):
     )
     state, state_shard = vendor.init_train_state(config, init_rng, mesh, resume=resuming)
     if resuming:
-        state = checkpoints.restore_state(manager, state, loader)
+        state = restore_state(manager, state, loader, state_shard)
+        if int(state.step) < settings.get("resume_completed_updates", 0):
+            raise ValueError("Restored optimizer step predates the migration checkpoint")
     jax.block_until_ready(state)
     # Initialization has a different large executable from the train step.
     # Release its caches before allocating the gradient/update workspace.
@@ -142,7 +149,7 @@ def run(settings, resume):
                     {
                         "step": step,
                         "total": config.num_train_steps,
-                        "epoch": step / plan["steps_per_epoch"],
+                        "epoch": epoch_at(settings, step, plan["steps_per_epoch"]),
                         "steps_per_epoch": plan["steps_per_epoch"],
                         "total_epochs": settings.get("epochs", 10),
                         **metrics,
@@ -153,7 +160,8 @@ def run(settings, resume):
                 flush=True,
             )
         if settings.get("save_checkpoint", True) and (
-            step % config.save_interval == 0 or step == config.num_train_steps
+            (step - settings.get("resume_completed_updates", 0)) % config.save_interval == 0
+            or step == config.num_train_steps
         ):
             # Wait for enough host RAM before staging a full optimizer state.
             minimum = settings.get("checkpoint_min_free_gib", 0)
@@ -183,7 +191,9 @@ def run(settings, resume):
             if settings.get("archive"):
                 from archive import archive_checkpoint
                 archive_checkpoint(config.checkpoint_dir / str(step), settings["archive"],
-                                   completed_step=step, steps_per_epoch=plan["steps_per_epoch"])
+                                   completed_step=step, steps_per_epoch=plan["steps_per_epoch"],
+                                   resume_completed_epochs=settings.get("resume_completed_epochs", 0),
+                                   resume_completed_updates=settings.get("resume_completed_updates", 0))
                 # Every epoch remains on OSS; retain just the latest local full state.
                 for old in manager.all_steps():
                     if old != step:
@@ -218,6 +228,10 @@ if __name__ == "__main__":
     p.add_argument("--output", required=True)
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--epochs", type=int, default=10)
+    p.add_argument("--resume-completed-epochs", type=int, default=0)
+    p.add_argument("--resume-completed-updates", type=int, default=0)
+    p.add_argument("--lr-steps-per-epoch", type=int)
+    p.add_argument("--lr-decay-steps", type=int)
     p.add_argument("--steps", type=int, help="Explicit update override, e.g. GPU preflight")
     p.add_argument("--save-freq", type=int, help="Defaults to every actual epoch")
     p.add_argument("--archive", help="OSS-mounted archive directory; saves local Orbax files first")

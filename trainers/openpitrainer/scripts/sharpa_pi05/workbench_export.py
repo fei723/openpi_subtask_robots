@@ -118,7 +118,7 @@ def workbench_manifest(manifest, step):
         batch=settings["batch_size"],
         steps=settings["steps"],
         save_steps=settings["save_freq"],
-        keep=max(1, math.ceil(settings["steps"] / settings["save_freq"])),
+        keep=max(1, math.ceil((settings["steps"] - settings.get("resume_completed_updates", 0)) / settings["save_freq"])),
         workers=settings.get("workers", 4),
         seed=settings.get("seed", 42),
         fsdp_devices=settings.get("fsdp_devices", 2),

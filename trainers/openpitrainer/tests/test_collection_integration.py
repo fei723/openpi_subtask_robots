@@ -68,3 +68,17 @@ def test_resume_reads_the_next_batch_instead_of_replaying_first_epoch():
         resumed.seek(completed)
         assert batches(resumed, 12 - completed) == continuous[completed:]
     assert continuous[:2] != continuous[2:4], "Epochs must reshuffle"
+
+
+def test_batch_change_preserves_epoch_and_lr_position():
+    from epoch_schedule import EpochCosineDecaySchedule, epoch_at, data_cursor
+    from openpi.training.optimizer import CosineDecaySchedule
+    settings = dict(resume_completed_epochs=1, resume_completed_updates=14146)
+    assert epoch_at(settings, 14146, 7073) == 1
+    assert epoch_at(settings, 77803, 7073) == 10
+    assert data_cursor(settings, 14146, 7073) == 7073
+    original = CosineDecaySchedule(decay_steps=141460).create()
+    resumed = EpochCosineDecaySchedule(decay_steps=141460, steps_per_epoch=7073,
+        lr_steps_per_epoch=14146, **settings).create()
+    for updates in (14146, 21219, 77803):
+        np.testing.assert_allclose(resumed(updates), original(epoch_at(settings, updates, 7073) * 14146))

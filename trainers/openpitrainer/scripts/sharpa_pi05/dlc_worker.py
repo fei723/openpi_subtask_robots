@@ -37,13 +37,15 @@ def main(plan_path):
         if len(hardware) != gpus or not all("H20" in line for line in hardware):
             raise ValueError(f"Expected {gpus} H20 GPUs, received {hardware}")
         update("runtime_setup", hardware=hardware)
-        shutil.copytree(run_root / "prepared_data", cache / "dataset")
+        shutil.copytree(plan["prepared_dataset"], cache / "dataset")
         tokenizer = cache / "assets/big_vision/paligemma_tokenizer.model"
         tokenizer.parent.mkdir(parents=True)
         shutil.copyfile(plan["tokenizer"], tokenizer)
         os.environ.update(OPENPI_DATA_HOME=str(cache / "assets"),
                           JAX_CACHE_DIR=str(local / "jax-cache"), OPENPI_VIDEO_BACKEND="pyav")
-        actual = training_plan(cache / "dataset", plan["batch_size"], plan["epochs"])
+        actual = training_plan(cache / "dataset", plan["batch_size"], plan["epochs"],
+                               resume_completed_epochs=plan.get("resume_completed_epochs", 0),
+                               resume_completed_updates=plan.get("resume_completed_updates", 0))
         for key in ("training_anchors", "episodes", "steps_per_epoch", "steps", "save_freq"):
             if actual[key] != plan[key]:
                 raise ValueError(f"Runtime data plan changed for {key}: {actual[key]} != {plan[key]}")
@@ -51,6 +53,13 @@ def main(plan_path):
                    "--dataset", str(cache / "dataset"), "--pretrained", plan["pretrained"],
                    "--batch-size", str(plan["batch_size"]), "--epochs", str(plan["epochs"]),
                    "--fsdp-devices", str(gpus), "--workers", "4", "--seed", "42", "--log-freq", "10"]
+        if plan.get("resume_checkpoint"):
+            checkpoint = Path(plan["resume_checkpoint"])
+            shutil.copytree(checkpoint, local / "checkpoints" / checkpoint.name)
+            command += ["--resume", "--resume-completed-epochs", str(plan["resume_completed_epochs"]),
+                        "--resume-completed-updates", str(plan["resume_completed_updates"]),
+                        "--lr-steps-per-epoch", str(plan["lr_steps_per_epoch"]),
+                        "--lr-decay-steps", str(plan["lr_decay_steps"])]
         (run_root / "logs").mkdir(exist_ok=True)
         def run(stage, extra):
             metrics = []

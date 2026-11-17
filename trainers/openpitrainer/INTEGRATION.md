@@ -37,3 +37,8 @@ Closed native Orbax checkpoint files are archived to OSS after every epoch.
 The archived step directory is the number of completed optimizer updates.
 Shuffling uses seed+epoch. Resuming this variant restores the next data batch
 from the optimizer update count, without decoding previous epochs again.
+
+Hardware/batch migration may resume this run's own full checkpoint. The epoch/LR
+coordinate is preserved while the actual Adam/update count continues. Use
+resume_completed_epochs, resume_completed_updates and lr_steps_per_epoch. Native
+restore explicitly places optimizer, model and EMA arrays on the new FSDP mesh.
