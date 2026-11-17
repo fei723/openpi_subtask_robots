@@ -27,6 +27,7 @@ def main(plan_path):
         write(run_root / "readiness.json", plan)
     local = Path("/tmp") / plan["run_id"]
     cache = Path("/dev/shm") / plan["run_id"]
+    checkpoint_root = Path(plan.get("local_checkpoint_root", str(local / "checkpoints")))
     local.mkdir(parents=True, exist_ok=False)
     cache.mkdir(parents=True, exist_ok=False)
     try:
@@ -42,7 +43,7 @@ def main(plan_path):
         tokenizer.parent.mkdir(parents=True)
         shutil.copyfile(plan["tokenizer"], tokenizer)
         os.environ.update(OPENPI_DATA_HOME=str(cache / "assets"),
-                          JAX_CACHE_DIR=str(local / "jax-cache"), OPENPI_VIDEO_BACKEND="pyav")
+                          JAX_CACHE_DIR=str(cache / "jax-cache"), OPENPI_VIDEO_BACKEND="pyav")
         actual = training_plan(cache / "dataset", plan["batch_size"], plan["epochs"],
                                resume_completed_epochs=plan.get("resume_completed_epochs", 0),
                                resume_completed_updates=plan.get("resume_completed_updates", 0))
@@ -55,7 +56,7 @@ def main(plan_path):
                    "--fsdp-devices", str(gpus), "--workers", "4", "--seed", "42", "--log-freq", "10"]
         if plan.get("resume_checkpoint"):
             checkpoint = Path(plan["resume_checkpoint"])
-            shutil.copytree(checkpoint, local / "checkpoints" / checkpoint.name)
+            shutil.copytree(checkpoint, checkpoint_root / checkpoint.name)
             command += ["--resume", "--resume-completed-epochs", str(plan["resume_completed_epochs"]),
                         "--resume-completed-updates", str(plan["resume_completed_updates"]),
                         "--lr-steps-per-epoch", str(plan["lr_steps_per_epoch"]),
@@ -76,7 +77,10 @@ def main(plan_path):
                             if stage == "formal":
                                 update("training", formal_startup_validation_status="passed_actual_training",
                                        gpu_preflight_status="passed_actual_training",
-                                       completed_optimizer_updates=row["step"], completed_epochs=row["epoch"])
+                                       completed_optimizer_updates=row["step"], completed_epochs=row["epoch"],
+                                       training_progress={"completed_updates": row["step"],
+                                           "effective_epochs": row["epoch"], "total_updates": row["total"],
+                                           "loss_last": row["loss"]})
                     elif line.startswith("CHECKPOINT_ARCHIVED ") and stage == "formal":
                         row = json.loads(line.removeprefix("CHECKPOINT_ARCHIVED "))
                         update("training", latest_archived_checkpoint=row["path"], saved_completed_epochs=row["epoch"])
@@ -88,7 +92,7 @@ def main(plan_path):
         # backward and optimizer updates. train.py checks every metric for finiteness.
         # Continue the same run: no redundant model initialization or GPU preflight job.
         update("formal_initialization", gpu_preflight_status="integrated_actual_startup")
-        run("formal", ["--output", str(local / "checkpoints"), "--archive", str(run_root)])
+        run("formal", ["--output", str(checkpoint_root), "--archive", str(run_root)])
         latest = json.loads((run_root / "latest_checkpoint.json").read_text())
         if latest["step"] != plan["steps"] or latest["epoch"] != 10:
             raise ValueError("Final archive does not contain all ten epochs")
