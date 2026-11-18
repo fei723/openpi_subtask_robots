@@ -10,6 +10,8 @@ import shutil
 import time
 from pathlib import Path
 
+from schedule import DEFAULT_CHECKPOINT_INTERVAL_EPOCHS, training_plan
+
 
 def vendor_module():
     path = Path(__file__).resolve().parents[2] / "vendor/openpi/scripts/train.py"
@@ -41,12 +43,12 @@ def run(settings, resume):
     from prepare import CAMERAS, FIELDS
     from workbench_export import dataset_contract
 
-    from schedule import training_plan
-
     settings = dict(settings)
+    settings.setdefault("checkpoint_interval_epochs", DEFAULT_CHECKPOINT_INTERVAL_EPOCHS)
     plan = training_plan(settings["dataset"], settings["batch_size"], settings.get("epochs", 10),
                          resume_completed_epochs=settings.get("resume_completed_epochs", 0),
-                         resume_completed_updates=settings.get("resume_completed_updates", 0))
+                         resume_completed_updates=settings.get("resume_completed_updates", 0),
+                         checkpoint_interval_epochs=settings["checkpoint_interval_epochs"])
     settings.setdefault("steps_per_epoch", plan["steps_per_epoch"])
     if settings.get("steps") is None:
         settings["steps"] = plan["steps"]
@@ -233,7 +235,8 @@ if __name__ == "__main__":
     p.add_argument("--lr-steps-per-epoch", type=int)
     p.add_argument("--lr-decay-steps", type=int)
     p.add_argument("--steps", type=int, help="Explicit update override, e.g. GPU preflight")
-    p.add_argument("--save-freq", type=int, help="Defaults to every actual epoch")
+    p.add_argument("--checkpoint-interval-epochs", type=float, default=DEFAULT_CHECKPOINT_INTERVAL_EPOCHS)
+    p.add_argument("--save-freq", type=int, help="Explicit checkpoint interval in optimizer updates")
     p.add_argument("--archive", help="OSS-mounted archive directory; saves local Orbax files first")
     p.add_argument("--log-freq", type=int, default=10)
     p.add_argument("--workers", type=int, default=4)

@@ -44,15 +44,19 @@ def main(plan_path):
         shutil.copyfile(plan["tokenizer"], tokenizer)
         os.environ.update(OPENPI_DATA_HOME=str(cache / "assets"),
                           JAX_CACHE_DIR=str(cache / "jax-cache"), OPENPI_VIDEO_BACKEND="pyav")
+        # Older submitted plans were frozen with one checkpoint per epoch.
+        checkpoint_interval = plan.get("checkpoint_interval_epochs", 1.0)
         actual = training_plan(cache / "dataset", plan["batch_size"], plan["epochs"],
                                resume_completed_epochs=plan.get("resume_completed_epochs", 0),
-                               resume_completed_updates=plan.get("resume_completed_updates", 0))
+                               resume_completed_updates=plan.get("resume_completed_updates", 0),
+                               checkpoint_interval_epochs=checkpoint_interval)
         for key in ("training_anchors", "episodes", "steps_per_epoch", "steps", "save_freq"):
             if actual[key] != plan[key]:
                 raise ValueError(f"Runtime data plan changed for {key}: {actual[key]} != {plan[key]}")
         command = [sys.executable, "-u", str(Path(__file__).with_name("train.py")),
                    "--dataset", str(cache / "dataset"), "--pretrained", plan["pretrained"],
                    "--batch-size", str(plan["batch_size"]), "--epochs", str(plan["epochs"]),
+                   "--checkpoint-interval-epochs", str(checkpoint_interval),
                    "--fsdp-devices", str(gpus), "--workers", "4", "--seed", "42", "--log-freq", "10"]
         if plan.get("resume_checkpoint"):
             checkpoint = Path(plan["resume_checkpoint"])

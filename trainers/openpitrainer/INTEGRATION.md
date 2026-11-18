@@ -21,7 +21,8 @@ excluded from loss. Original recording timestamps, videos, selections and masks
 remain unchanged. Quantiles use each valid physical frame once.
 
 Training defaults to **10 real drop-last loader epochs**, global batch64,
-per-epoch saves, no gradient accumulation. The LR peak remains upstream2.5e-5,
+checkpoints every 0.25 epoch (rounded up to whole optimizer updates), and no gradient accumulation.
+The LR peak remains upstream2.5e-5,
 warmup1000 (clipped for smoke runs), cosine decay ends at the actual final update.
 All new jobs start from original released pi05_base with a new optimizer.
 `--steps` and `--save-freq` are explicit overrides for preflight/debugging only.
@@ -33,7 +34,7 @@ Train: `python scripts/sharpa_pi05/train.py --dataset CACHE --pretrained PI05_BA
 The first actual full-batch updates validate strict base loading and finite
 forward/backward/optimizer behavior, then continue directly. No duplicate GPU
 smoke job or repeated model initialization is required.
-Closed native Orbax checkpoint files are archived to OSS after every epoch.
+Closed native Orbax checkpoint files are archived to OSS at each checkpoint.
 The archived step directory is the number of completed optimizer updates.
 Shuffling uses seed+epoch. Resuming this variant restores the next data batch
 from the optimizer update count, without decoding previous epochs again.
