@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 from prepare import CAMERAS, DIM, FIELDS
+from visual_preprocessing import camera_enabled, placeholder
 
 
 class EpochSampler:
@@ -80,6 +81,10 @@ class SharpaDataset:
         episode = self.meta["episodes"][int(self.episode[index])]
         images = {}
         for camera in CAMERAS:
+            policy = self.meta.get("visual_preprocessing", {})
+            if not camera_enabled(policy, camera):
+                images[camera] = placeholder(policy)
+                continue
             video = episode["videos"][camera]
             frame = decode_video_frames(
                 Path(video["path"]),

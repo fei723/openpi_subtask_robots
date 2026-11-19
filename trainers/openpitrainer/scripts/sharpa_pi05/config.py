@@ -13,17 +13,21 @@ from openpi.shared import normalize
 from openpi.training import config as cfg
 from epoch_schedule import EpochCosineDecaySchedule
 from prepare import CAMERAS, DIM
+from visual_preprocessing import transform_images
 
 
 @dataclasses.dataclass(frozen=True)
 class Inputs(transforms.DataTransformFn):
+    visual_preprocessing: dict = dataclasses.field(default_factory=dict)
+
     def __call__(self, data):
         if np.shape(data["state"])[-1] != DIM:
             raise ValueError("Expected 58-D state")
         names = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
+        images, masks = transform_images(data["images"], self.visual_preprocessing)
         result = {
-            "image": dict(zip(names, (data["images"][k] for k in CAMERAS), strict=True)),
-            "image_mask": {k: np.True_ for k in names},
+            "image": dict(zip(names, (images[k] for k in CAMERAS), strict=True)),
+            "image_mask": dict(zip(names, (masks[k] for k in CAMERAS), strict=True)),
             "state": data["state"],
         }
         for key in ("actions", "action_valid", "prompt"):
@@ -34,11 +38,13 @@ class Inputs(transforms.DataTransformFn):
 
 @dataclasses.dataclass(frozen=True)
 class DataConfig(cfg.DataConfigFactory):
+    visual_preprocessing: dict = dataclasses.field(default_factory=dict)
+
     def create(self, assets_dirs, model_config):
         base = self.create_base_config(assets_dirs, model_config)
         return dataclasses.replace(
             base,
-            data_transforms=transforms.Group(inputs=[Inputs()]),
+            data_transforms=transforms.Group(inputs=[Inputs(self.visual_preprocessing)]),
             model_transforms=cfg.ModelTransformFactory()(model_config),
             use_quantile_norm=True,
             action_sequence_keys=("actions",),
@@ -60,7 +66,11 @@ def build(settings, resume=False, checkpoint=None):
     identifier = "sharpa58_q01q99"
     if checkpoint:
         asset_root = Path(checkpoint) / "assets"
+        manifest = json.loads((Path(checkpoint) / "training_manifest.json").read_text())
+        visual_policy = manifest.get("dataset", {}).get("visual_preprocessing", {})
     else:
+        metadata = json.loads((Path(settings["dataset"]) / "metadata.json").read_text())
+        visual_policy = metadata.get("visual_preprocessing", {})
         source = Path(settings["dataset"]) / "stats.json"
         raw = json.loads(source.read_text())
         digest = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
@@ -82,6 +92,7 @@ def build(settings, resume=False, checkpoint=None):
         data=DataConfig(
             repo_id="sharpa58",
             assets=cfg.AssetsConfig(assets_dir=str(asset_root), asset_id=identifier),
+            visual_preprocessing=visual_policy,
         ),
         # If a crashed run has no committed checkpoint yet, OpenPI falls back
         # to fresh initialization. Keep the pretrained loader available then.
@@ -114,5 +125,6 @@ def build(settings, resume=False, checkpoint=None):
             "normalization": "q01q99",
             "rtc_max_delay": 10,
             "tail": "repeat_last_mask_global_valid_mean",
+            "visual_preprocessing": visual_policy,
         },
     )

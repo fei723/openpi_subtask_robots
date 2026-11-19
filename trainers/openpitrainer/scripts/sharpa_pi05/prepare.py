@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from visual_preprocessing import camera_enabled
 
 FIELDS = [
     ("left_arm_joint_pos", 7),
@@ -38,9 +39,15 @@ def prepare(sources, output, *, selections=None, quality=None, collection=None):
     arrays = {k: [] for k in ("state", "actions", "timestamp", "episode", "task", "obs_valid", "action_valid", "target_end")}
     episodes, tasks = [], []
     offset = 0
+    visual_preprocessing = None
     for source in sources:
         root = Path(source).resolve()
         info = json.loads((root / "meta/info.json").read_text())
+        policy = info.get("visual_preprocessing", {})
+        if visual_preprocessing is None:
+            visual_preprocessing = policy
+        elif visual_preprocessing != policy:
+            raise ValueError("Sources must use the same visual preprocessing policy")
         if info["codebase_version"] != "v3.0":
             raise ValueError(f"Expected v3.0: {root}")
         keys = [
@@ -129,7 +136,7 @@ def prepare(sources, output, *, selections=None, quality=None, collection=None):
             for prefix, valid in (("observation.state", obs), ("action", act)):
                 keys = [f"{prefix}.{field}" for field, _ in FIELDS]
                 if prefix == "observation.state":
-                    keys += ["observation.images." + c for c in CAMERAS]
+                    keys += ["observation.images." + c for c in CAMERAS if camera_enabled(policy, c)]
                 for key in keys:
                     for lo, hi in masks.get(key, []):
                         if not 0 <= lo < hi <= b - a:
@@ -203,6 +210,7 @@ def prepare(sources, output, *, selections=None, quality=None, collection=None):
         "invalid_action_frames": int((~arrays["action_valid"]).sum()),
         "quality_policy": "Selected recordings only; field-specific source clocks; contiguous valid action prefixes, padding excluded; no frame splicing",
         "temporal_quality": quality,
+        "visual_preprocessing": visual_preprocessing or {},
     }
     (output / "metadata.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2))
     (output / "stats.json").write_text(json.dumps(stats, indent=2))

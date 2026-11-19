@@ -69,6 +69,7 @@ def dataset_contract(dataset):
         "sources": meta["sources"],
         "frames": meta["frames"],
         "episodes": len(meta["episodes"]),
+        **({"visual_preprocessing": meta["visual_preprocessing"]} if meta.get("visual_preprocessing") else {}),
     }
 
 
@@ -131,6 +132,7 @@ def workbench_manifest(manifest, step):
         lr_decay_steps=lr["decay_steps"],
         weight_decay=manifest["optimizer"]["weight_decay"],
         ema=manifest["ema_decay"],
+        **({"visual_preprocessing": data["visual_preprocessing"]} if data.get("visual_preprocessing") else {}),
     )
     return dict(
         schema=1,
@@ -150,6 +152,7 @@ def workbench_manifest(manifest, step):
         joint_units="radians",
         cameras=["head", "left_wrist", "right_wrist"],
         camera_sources=dict(zip(("head", "left_wrist", "right_wrist"), CAMERAS)),
+        **({"visual_preprocessing": data["visual_preprocessing"], "inference_adapter": "adapter/infer.py:load_policy"} if data.get("visual_preprocessing") else {}),
         trained_rtc_delay=delay,
         rtc_modes=["guided"] + (["trained"] if delay else []),
         rtc_training=dict(
