@@ -27,7 +27,12 @@ def write_deployment_metadata(checkpoint, manifest):
     (checkpoint / "training_manifest.json").write_text(json.dumps(manifest, indent=2))
     adapter = checkpoint / "adapter"
     adapter.mkdir(exist_ok=True)
-    for name in ("config.py", "model.py", "prepare.py", "dataset.py", "infer.py", "epoch_schedule.py", "visual_preprocessing.py"):
+    for name in (
+        "config.py", "model.py", "prepare.py", "dataset.py", "infer.py",
+        "epoch_schedule.py", "visual_preprocessing.py", "serve_washcrop.py",
+        "pi05_washcrop_rxmotion.py", "pi05_washcrop_rxmotion.json",
+        "pi05_task4_rightcrop_rxmotion.py",
+    ):
         shutil.copy2(Path(__file__).with_name(name), adapter / name)
     write_workbench_export(checkpoint, manifest)
 

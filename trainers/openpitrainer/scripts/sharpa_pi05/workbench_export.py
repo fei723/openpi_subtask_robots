@@ -69,6 +69,7 @@ def dataset_contract(dataset):
         "sources": meta["sources"],
         "frames": meta["frames"],
         "episodes": len(meta["episodes"]),
+        "tasks": meta.get("tasks", []),
         **({"visual_preprocessing": meta["visual_preprocessing"]} if meta.get("visual_preprocessing") else {}),
     }
 

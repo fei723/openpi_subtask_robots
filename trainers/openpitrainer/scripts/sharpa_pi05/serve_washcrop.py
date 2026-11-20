@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 import numpy as np
+from visual_preprocessing import raw_cameras
 
 PROMPT = "Attach a pipette tip with the right hand"
 CAMERAS = ("head_color", "right_wrist_color")
@@ -17,9 +18,16 @@ class WashCropPolicy:
         model = manifest["model"]
         visual = manifest["dataset"]["visual_preprocessing"]
         enabled = {key for key, value in visual["camera_masks"].items() if value}
-        crop = visual["camera_crops"]["right_wrist_color"]
-        if enabled != set(CAMERAS) or crop["xywh"] != [0, 160, 500, 500]:
-            raise ValueError("Expected the WashCrop right-wrist crop and disabled left wrist")
+        remapped = visual.get("camera_sources", {}) == {"left_wrist_color": "right_wrist_color"}
+        crop_slot = "left_wrist_color" if remapped else "right_wrist_color"
+        crop = visual["camera_crops"][crop_slot]
+        expected = (
+            {"head_color", "left_wrist_color", "right_wrist_color"} if remapped else set(CAMERAS)
+        )
+        self.cameras = raw_cameras(visual)
+        if enabled != expected or self.cameras != CAMERAS or crop["xywh"] != [0, 160, 500, 500]:
+            raise ValueError("Expected a right-source 500px crop and head/right physical cameras")
+        self.prompt = (manifest["dataset"].get("tasks") or [PROMPT])[0]
         self.horizon = model["action_horizon"]
         self.action_dim = model["action_dim"]
         self.max_delay = model["train_time_rtc_max_delay"]
@@ -37,7 +45,9 @@ class WashCropPolicy:
             "joint_units": "radians",
             "joint_order": ["left_arm:7", "left_hand:22", "right_arm:7", "right_hand:22"],
             "control_hz": 30,
-            "rgb_views": list(CAMERAS),
+            "rgb_views": list(self.cameras),
+            "model_camera_inputs": sorted(enabled),
+            "default_prompt": self.prompt,
             "visual_preprocessing": visual,
             "rtc_max_delay": self.max_delay,
         }
@@ -46,11 +56,11 @@ class WashCropPolicy:
         state = np.asarray(observation["state"], dtype=np.float32)
         if state.shape != (self.action_dim,) or not np.isfinite(state).all():
             raise ValueError("Expected 58 finite measured joint angles in radians")
-        images = {camera: np.asarray(observation["images"][camera]) for camera in CAMERAS}
+        images = {camera: np.asarray(observation["images"][camera]) for camera in self.cameras}
         for camera, image in images.items():
             if image.ndim != 3 or image.shape[-1] != 3 or image.dtype != np.uint8:
                 raise ValueError(f"{camera}: expected HWC uint8 RGB")
-        prompt = observation.get("prompt", PROMPT)
+        prompt = observation.get("prompt", self.prompt)
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("Expected a nonempty task prompt")
         prefix = np.asarray(
@@ -103,7 +113,9 @@ def main():
 
     policy = create_policy(checkpoint)
     blank = np.zeros(policy.raw_right_shape, dtype=np.uint8)
-    policy.infer({"images": dict.fromkeys(CAMERAS, blank), "state": np.zeros(58, np.float32)})
+    policy.infer(
+        {"images": dict.fromkeys(policy.cameras, blank), "state": np.zeros(58, np.float32)}
+    )
     logging.info("WashCrop warm-up passed. Serving 50 steps of 58 absolute joint targets.")
     WebsocketPolicyServer(
         policy, host=args.host, port=args.port, metadata=policy.metadata

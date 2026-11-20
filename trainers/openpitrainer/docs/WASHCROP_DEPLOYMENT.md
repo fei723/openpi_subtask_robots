@@ -1,4 +1,6 @@
-# T03 WashCrop 真机部署
+# Tianji + Sharpa WashCrop 真机部署
+
+## 任务3：右腕裁剪、左腕禁用
 
 WashCrop 接收头部 RGB、原始右腕 RGB 和 58 维真实关节角。服务端从 checkpoint 中读取相机配置，将右腕的 `1280×720` RGB 裁成 `x=0, y=160, w=500, h=500`，再交给模型的 `224×224` 图像变换。左腕关闭。已裁好的 `500×500` RGB 也可传入。
 
@@ -22,3 +24,29 @@ python scripts/sharpa_pi05/pi05_washcrop_rxmotion.py --host MODEL_SERVER --port 
 WebSocket 请求为 `{"images": {"head_color": RGB, "right_wrist_color": RGB}, "state": measured_joint_state, "prompt": "Attach a pipette tip with the right hand"}`。响应 `actions` 的形状为 `[50, 58]`，单位为 rad，状态与动作都按左臂 7、左手 22、右臂 7、右手 22 排列。
 
 服务端还接受可选的 `action_prefix`，由调用方传入与本次观测时间对齐、已提交执行的 `K×58` 绝对动作，`1 ≤ K ≤ 10`。它用 checkpoint 的动作统计量归一化，再送入 trained RTC clean-prefix sampler。当前 RxMotion 启动器走原有串行 joint 节点。RTC 自动排队仍需 RxMotion 关节模式的调度适配。
+
+## T04 washed-v5：右腕原图＋右腕局部
+
+任务4新版本保留头部原图、右腕原图，在原左腕槽位放置右腕
+`x=0,y=160,w=500,h=500` 的裁剪图，三个模型图像mask均为true。
+数据集实际保存500×500左槽视频，其视频分片编号、时间偏移和时间质量掩码均来自右腕。
+训练读取已落盘裁剪图，不重复裁剪；推理只需头部和原始720p右腕，从同一右腕帧生成局部。
+`camera_sources={"left_wrist_color":"right_wrist_color"}` 随checkpoint保存。
+同一服务入口支持这版映射，并从checkpoint的dataset.tasks取得默认任务指令。
+
+```bash
+python adapter/serve_washcrop.py --checkpoint /path/to/task4/checkpoint --port 8000
+# 在现有RxTianjiSharpa环境，只启动客户端，默认仍为dry run：
+python adapter/pi05_task4_rightcrop_rxmotion.py --host MODEL_SERVER --port 8000
+```
+
+新checkpoint会随adapter附带服务端、客户端启动器和两路物理相机配置。
+任务4数据入口是 `data/TJ_sharpa/t04_aspirate_dispense-washed-v5-rightfull-rightcrop500/`，
+基于动作字段修正后重新清洗的v5：462条来源、577个片段、427748帧。
+新训练使用原始 `pi05_base`、fresh optimizer/schedule/step，4卡H20/global64，
+10个实际epoch，每0.25epoch保存（按实际drop-last loader向上取整）。
+
+任务4的缓存准备与读取验证入口为工作空间的
+`data/TJ_sharpa/tools/validate_task4_dual_right_view.py`。它读取新数据集
+`meta/training_selection.json` 和 `meta/temporal_quality.json`，使用本分支
+`prepare.py`、`dataset.py` 生成独立关节58维缓存和归一化统计。
