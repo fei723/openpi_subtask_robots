@@ -230,7 +230,7 @@ if __name__ == "__main__":
     p.add_argument("--output", required=True)
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--epochs", type=int, default=10)
-    p.add_argument("--resume-completed-epochs", type=int, default=0)
+    p.add_argument("--resume-completed-epochs", type=float, default=0)
     p.add_argument("--resume-completed-updates", type=int, default=0)
     p.add_argument("--lr-steps-per-epoch", type=int)
     p.add_argument("--lr-decay-steps", type=int)

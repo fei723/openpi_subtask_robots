@@ -4,7 +4,7 @@ import json
 import math
 from dataset import SharpaDataset
 
-DEFAULT_CHECKPOINT_INTERVAL_EPOCHS = 0.25
+DEFAULT_CHECKPOINT_INTERVAL_EPOCHS = 0.2
 
 def training_plan(dataset, batch_size, epochs=10, *, resume_completed_epochs=0, resume_completed_updates=0,
                   checkpoint_interval_epochs=DEFAULT_CHECKPOINT_INTERVAL_EPOCHS):
@@ -19,7 +19,7 @@ def training_plan(dataset, batch_size, epochs=10, *, resume_completed_epochs=0, 
     return dict(episodes=len(ds.meta["episodes"]), frames=ds.meta["frames"],
                 training_anchors=len(ds), batch_size=batch_size,
                 steps_per_epoch=steps, epochs=epochs,
-                steps=resume_completed_updates + (epochs - resume_completed_epochs) * steps,
+                steps=resume_completed_updates + round((epochs - resume_completed_epochs) * steps),
                 resume_completed_epochs=resume_completed_epochs, resume_completed_updates=resume_completed_updates,
                 save_freq=math.ceil(steps * checkpoint_interval_epochs),
                 checkpoint_interval_epochs=checkpoint_interval_epochs, dropped_anchors_per_epoch=len(ds) % batch_size,

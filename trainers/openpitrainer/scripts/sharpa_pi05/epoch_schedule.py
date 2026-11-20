@@ -11,7 +11,7 @@ def epoch_at(settings, updates, steps_per_epoch):
 
 
 def data_cursor(settings, updates, steps_per_epoch):
-    return settings.get("resume_completed_epochs", 0) * steps_per_epoch + (
+    return round(settings.get("resume_completed_epochs", 0) * steps_per_epoch) + (
         updates - settings.get("resume_completed_updates", 0)
     )
 
