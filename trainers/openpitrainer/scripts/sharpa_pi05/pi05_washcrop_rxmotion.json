@@ -1,0 +1,6 @@
+{
+  "cameras": {
+    "head_color": {"topic": "/camera/head/color/image_raw/compressed"},
+    "right_wrist_color": {"topic": "/camera/right_wrist/color/image_raw/compressed"}
+  }
+}

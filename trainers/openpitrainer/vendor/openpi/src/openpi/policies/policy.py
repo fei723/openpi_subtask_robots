@@ -86,6 +86,8 @@ class Policy(BasePolicy):
         inputs = jax.tree.map(lambda x: x, obs)
         realtime_kwargs: dict[str, Any] = {}
         control_kwargs: dict[str, Any] = {}
+        trained_prefix = inputs.pop("action_prefix", None)
+        prefix_length = inputs.pop("prefix_length", 0)
         if isinstance(inputs, dict):
             for key in self._REALTIME_FIELDS:
                 if key in inputs:
@@ -96,9 +98,15 @@ class Policy(BasePolicy):
         # Normalize the previous chunk with exactly the same input pipeline as
         # training actions before it reaches the guidance sampler.
         prev_raw = realtime_kwargs.pop("prev_action_chunk", None)
+        if trained_prefix is not None:
+            if self._is_pytorch_model or realtime_kwargs or prev_raw is not None:
+                raise ValueError("A trained RTC prefix requires the JAX trained sampler")
+            inputs["actions"] = np.asarray(trained_prefix, dtype=np.float32)
         if prev_raw is not None and isinstance(inputs, dict):
             inputs["actions"] = np.asarray(prev_raw, dtype=np.float32)
         inputs = self._input_transform(inputs)
+        if trained_prefix is not None:
+            trained_prefix = inputs.pop("actions")
         if prev_raw is not None and isinstance(inputs, dict) and "actions" in inputs:
             realtime_kwargs["prev_action_chunk"] = inputs.pop("actions")
         if not self._is_pytorch_model:
@@ -112,6 +120,9 @@ class Policy(BasePolicy):
 
         # Prepare kwargs for sample_actions
         sample_kwargs = dict(self._sample_kwargs)
+        if trained_prefix is not None:
+            sample_kwargs["action_prefix"] = jnp.asarray(trained_prefix)[None, ...]
+            sample_kwargs["prefix_length"] = prefix_length
         if "num_steps" in control_kwargs:
             sample_kwargs["num_steps"] = int(control_kwargs["num_steps"])
         if noise is None and "noise" in control_kwargs:
