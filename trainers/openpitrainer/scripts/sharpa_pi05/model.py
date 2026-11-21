@@ -11,10 +11,13 @@ from openpi.models import model as base
 from openpi.models import pi0, pi0_config
 from openpi.training import weight_loaders
 
+from bbox import COORDS, LOC_BINS, LOC_START, OBJECT_TOKENS
+
 
 @struct.dataclass
 class SharpaObservation(base.Observation):
     action_valid: object = None
+    bbox_bins: object = None
 
 
 def global_masked_loss(per_action_loss, valid):
@@ -34,11 +37,62 @@ def rtc_masks(valid, delay):
     return prefix, valid & ~prefix
 
 
+def isolate_bbox_attention(mask, prefix_length):
+    """Box tokens see the observation and their own causal history only."""
+    token = jnp.arange(mask.shape[-1]) - prefix_length
+    groups = jnp.where((token >= 0) & (token < len(OBJECT_TOKENS) * COORDS), token // COORDS, -1)
+    return mask & ((groups[None, :] < 0) | (groups[:, None] == groups[None, :]))
+
+
+def bbox_metrics(logits, targets):
+    valid = targets >= 0
+    indices = jnp.maximum(targets, 0)[..., None]
+    log_probs = jax.nn.log_softmax(logits, axis=-1)
+    errors = -jnp.take_along_axis(log_probs, indices, axis=-1)[..., 0]
+    count = jnp.sum(valid)
+    denominator = jnp.maximum(count, 1)
+    return {
+        "bbox_ce": jnp.sum(jnp.where(valid, errors, 0)) / denominator,
+        "bbox_token_accuracy": jnp.sum(valid & (jnp.argmax(logits, axis=-1) == targets)) / denominator,
+        "bbox_boxes": count.astype(jnp.float32) / COORDS,
+    }
+
+
 class SharpaPi0(pi0.Pi0):
+    def __init__(self, config, **kwargs):
+        super().__init__(config, **kwargs)
+        self.bbox_loss_weight = config.bbox_loss_weight
+
     def compute_loss(self, rng, observation, actions, *, train=False):
+        action_loss, metrics = self._loss_terms(rng, observation, actions, train=train)
+        return action_loss + self.bbox_loss_weight * metrics["bbox_ce"] if metrics else action_loss
+
+    def compute_loss_with_metrics(self, rng, observation, actions, *, train=False):
+        action_loss, metrics = self._loss_terms(rng, observation, actions, train=train)
+        action_mean = jnp.mean(action_loss)
+        return action_mean + self.bbox_loss_weight * metrics["bbox_ce"], {"loss_action": action_mean, **metrics}
+
+    def _bbox_embeddings(self, targets):
+        roles = jnp.broadcast_to(jnp.asarray(OBJECT_TOKENS)[None, :, None], (*targets.shape[:2], 1))
+        history = LOC_START + jnp.maximum(targets[..., :-1], 0)
+        inputs = jnp.concatenate([roles, history], axis=-1).reshape(targets.shape[0], -1)
+        return self.PaliGemma.llm(inputs, method="embed")
+
+    def _bbox_logits(self, hidden, targets_shape):
+        tokens = LOC_START + jnp.arange(LOC_BINS, dtype=jnp.int32)[None, :]
+        locations = self.PaliGemma.llm(tokens, method="embed")[0]
+        # Tied LM output projection over the valid coordinate-token vocabulary.
+        # Gemma's input embedding method also applies sqrt(width), so undo it here.
+        logits = jnp.einsum("bsd,kd->bsk", hidden.astype(jnp.float32), locations.astype(jnp.float32))
+        return (logits * hidden.shape[-1] ** -0.5).reshape(*targets_shape, LOC_BINS)
+
+    def _loss_terms(self, rng, observation, actions, *, train):
         valid = observation.action_valid
         if valid is None or valid.shape != actions.shape[:2] or actions.shape[-1] != 58:
             raise ValueError("Expected 58-D actions and [B,H] action_valid")
+        targets = observation.bbox_bins if self.bbox_loss_weight else None
+        if self.bbox_loss_weight and (targets is None or targets.shape != (len(actions), len(OBJECT_TOKENS), COORDS)):
+            raise ValueError("BBox supervision requires [B,2,4] coordinate bins")
         prep_rng, noise_rng, time_rng, delay_rng = jax.random.split(rng, 4)
         observation = base.preprocess_observation(prep_rng, observation, train=train)
         shape = actions.shape[:-2]
@@ -54,17 +108,32 @@ class SharpaPi0(pi0.Pi0):
             xt = jnp.where(prefix[..., None], actions, xt)
         pt, pm, pa = self.embed_prefix(observation)
         st, sm, sa, cond = self.embed_suffix(observation, xt, time)
+        prefix_length = pt.shape[1]
+        if targets is not None:
+            box_tokens = self._bbox_embeddings(targets)
+            pt = jnp.concatenate([pt, box_tokens], axis=1)
+            pm = jnp.concatenate([pm, jnp.ones(box_tokens.shape[:2], dtype=bool)], axis=1)
+            pa = jnp.concatenate([pa, jnp.ones(box_tokens.shape[1], dtype=bool)])
         inputs = jnp.concatenate([pm, sm], axis=1)
         ar = jnp.concatenate([pa, sa], axis=0)
-        (_, suffix), _ = self.PaliGemma.llm(
+        mask = pi0.make_attn_mask(inputs, ar)
+        positions = jnp.cumsum(inputs, axis=1) - 1
+        if targets is not None:
+            mask = isolate_bbox_attention(mask, prefix_length)
+            # Preserve the action RoPE positions from the bbox-free inference path.
+            positions = positions.at[:, pt.shape[1]:].add(prefix_length - pt.shape[1])
+        (prefix, suffix), _ = self.PaliGemma.llm(
             [pt, st],
-            mask=pi0.make_attn_mask(inputs, ar),
-            positions=jnp.cumsum(inputs, axis=1) - 1,
+            mask=mask,
+            positions=positions,
             adarms_cond=[None, cond],
         )
         vt = self.action_out_proj(suffix[:, -self.action_horizon :])
         loss = jnp.mean(jnp.square(vt - ut), axis=-1)
-        return global_masked_loss(loss, keep)
+        metrics = {} if targets is None else bbox_metrics(
+            self._bbox_logits(prefix[:, prefix_length:], targets.shape), targets
+        )
+        return global_masked_loss(loss, keep), metrics
 
 
 @dataclasses.dataclass(frozen=True)
@@ -73,6 +142,7 @@ class SharpaConfig(pi0_config.Pi0Config):
     pi05: bool = True
     max_token_len: int = 512
     train_time_rtc_max_delay: int = 10
+    bbox_loss_weight: float = 0.0
 
     def create(self, rng):
         return SharpaPi0(self, rngs=nnx.Rngs(rng))

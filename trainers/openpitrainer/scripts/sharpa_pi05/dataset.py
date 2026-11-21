@@ -35,9 +35,10 @@ class EpochSampler:
 
 
 class SharpaDataset:
-    def __init__(self, root, horizon=50):
+    def __init__(self, root, horizon=50, bbox_targets=None):
         self.root = Path(root)
         self.horizon = horizon
+        self.bbox_targets = bbox_targets
         self.meta = json.loads((self.root / "metadata.json").read_text())
         expected_fields = [list(item) for item in FIELDS]
         if (
@@ -56,7 +57,7 @@ class SharpaDataset:
             setattr(self, key, np.load(self.root / (key + ".npy"), mmap_mode="r"))
 
     def __getstate__(self):
-        return {"root": self.root, "horizon": self.horizon, "meta": self.meta}
+        return {"root": self.root, "horizon": self.horizon, "meta": self.meta, "bbox_targets": self.bbox_targets}
 
     def __setstate__(self, state):
         self.__dict__.update(state)
@@ -96,22 +97,25 @@ class SharpaDataset:
             images[camera] = np.clip(np.asarray(frame).transpose(1, 2, 0) * 255, 0, 255).astype(
                 np.uint8
             )
-        return {
+        sample = {
             "images": images,
             "state": self.state[index].copy(),
             "actions": actions,
             "action_valid": valid,
             "prompt": self.meta["tasks"][int(self.task[index])],
         }
+        if self.bbox_targets is not None:
+            sample["bbox_bins"] = self.bbox_targets[index].copy()
+        return sample
 
 
-def install_loader(root):
+def install_loader(root, bbox_targets=None):
     from model import SharpaObservation
     from openpi.models.model import Observation
     from openpi.training import data_loader
 
     def factory(_data_config, action_horizon, _model_config):
-        return SharpaDataset(root, action_horizon)
+        return SharpaDataset(root, action_horizon, bbox_targets)
 
     class Loader(data_loader.DataLoaderImpl):
         def __init__(self, data_config, wrapped):
@@ -144,7 +148,7 @@ def install_loader(root):
             for batch in self._data_loader:
                 obs = Observation.from_dict(batch)
                 yield (
-                    SharpaObservation(**vars(obs), action_valid=batch["action_valid"]),
+                    SharpaObservation(**vars(obs), action_valid=batch["action_valid"], bbox_bins=batch.get("bbox_bins")),
                     batch["actions"],
                 )
 

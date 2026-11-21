@@ -1,4 +1,4 @@
-> 本分支集成说明见 [INTEGRATION.md](INTEGRATION.md)。本地默认训练 10 个实际 epoch、每轮保存；下面显式指定的 step 示例保留为上游用法。
+> 本分支集成说明见 [INTEGRATION.md](INTEGRATION.md)。默认训练 10 个实际 epoch，每 0.2 个 epoch 保存一次。
 
 # OpenpiTrainer
 
@@ -97,9 +97,48 @@ python -u scripts/sharpa_pi05/train.py \
    cosine 到第 30000 步降至 2.5e-6。改变总训练步数不会自动改变此 schedule。
    模型/loss 在 `model.py`，优化配置在 `config.py` 及上游 `training/optimizer.py`。
 
-日志输出 JSON 行：`step`、`loss`、`grad_norm`、`param_norm`、平均每步时间和 ETA。
-当前只有一个 flow-matching loss，无其他辅助 loss 分项。
+日志输出 JSON 行，包括 `step`、`loss`、`grad_norm`、`param_norm`、平均每步时间和 ETA。
 数据缓存保存原视频的绝对路径，训练期间必须保持源视频可访问。
+
+## Task 3 右腕框监督
+
+在同一份 DemoCrop 数据上联合训练 PI05 RTC 动作和目标框。坐标按 PaliGemma 的
+`ymin, xmin, ymax, xmax` 顺序量化成 1,024 档，分别预测喷嘴和目标枪头开口。
+动作专家通过原来的 RTC 路径计算 loss。框标签只提供给负责预测该框的 VLM token。
+动作推理仍使用现有服务入口和 checkpoint 格式。
+
+标注 JSON 与已准备数据的源数据集名匹配。每条记录使用该 LeRobot 数据集的
+`episode_index` 和从 0 开始的 `frame_index`。坐标是**存盘右腕裁剪图**里的
+`[xmin, ymin, xmax, ymax]` 像素边界，`image_size` 是 `[宽, 高]`。
+框不可见或没有标注时写 `null` 或省略该对象，该帧仍参与动作训练。以下数字仅作格式示例。
+
+```json
+{
+  "version": 1,
+  "dataset_id": "t03_attach_pipette_tip-demo-crop500-leftpad",
+  "camera": "right_wrist_color",
+  "image_size": [500, 500],
+  "coordinate_space": "crop_xyxy_pixels",
+  "annotations": [
+    {"episode_index": 0, "frame_index": 12, "pipette_nozzle": [80, 40, 107, 77], "tip_opening": null}
+  ]
+}
+```
+
+```bash
+python scripts/sharpa_pi05/bbox.py --dataset "$PREPARED_DATA" --annotations "$BBOX_JSON"
+
+python -u scripts/sharpa_pi05/train.py \
+  --dataset "$PREPARED_DATA" --pretrained "$PI05_BASE" --output "$RUN_DIR" \
+  --bbox-annotations "$BBOX_JSON" --bbox-loss-weight 0.1 \
+  --batch-size 64 --fsdp-devices 4 --epochs 10
+```
+
+验证脚本输出有效训练帧的标注覆盖数和 SHA-256。DLC 计划传入 `bbox_annotations`、
+`bbox_annotation_sha256` 和 `bbox_loss_weight`。训练和续训核对标注快照。
+训练日志分别记录 `loss_action`、`bbox_ce`、`bbox_token_accuracy` 和 `bbox_boxes`。
+总 loss 为 `loss_action + 0.1 × bbox_ce`，CE 按全局批次的有效坐标 token 平均。
+同数据跑动作对照可设置 `--bbox-loss-weight 0`。
 
 ## 输出
 

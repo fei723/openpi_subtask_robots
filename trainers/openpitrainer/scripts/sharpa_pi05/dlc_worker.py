@@ -58,6 +58,17 @@ def main(plan_path):
                    "--batch-size", str(plan["batch_size"]), "--epochs", str(plan["epochs"]),
                    "--checkpoint-interval-epochs", str(checkpoint_interval),
                    "--fsdp-devices", str(gpus), "--workers", "4", "--seed", "42", "--log-freq", "10"]
+        if plan.get("bbox_annotations"):
+            from bbox import load_bbox_targets
+
+            annotations = cache / "bbox_annotations.json"
+            shutil.copyfile(plan["bbox_annotations"], annotations)
+            _, report = load_bbox_targets(cache / "dataset", annotations)
+            if report["sha256"] != plan["bbox_annotation_sha256"]:
+                raise ValueError("BBox annotations changed after the training plan was prepared")
+            command += ["--bbox-annotations", str(annotations)]
+        if "bbox_loss_weight" in plan:
+            command += ["--bbox-loss-weight", str(plan["bbox_loss_weight"])]
         if plan.get("resume_checkpoint"):
             checkpoint = Path(plan["resume_checkpoint"])
             shutil.copytree(checkpoint, checkpoint_root / checkpoint.name)
@@ -84,7 +95,10 @@ def main(plan_path):
                                        completed_optimizer_updates=row["step"], completed_epochs=row["epoch"],
                                        training_progress={"completed_updates": row["step"],
                                            "effective_epochs": row["epoch"], "total_updates": row["total"],
-                                           "loss_last": row["loss"]})
+                                           "loss_last": row["loss"], **{
+                                               key: row[key] for key in ("loss_action", "bbox_ce", "bbox_token_accuracy", "bbox_boxes")
+                                               if key in row
+                                           }})
                     elif line.startswith("CHECKPOINT_ARCHIVED ") and stage == "formal":
                         row = json.loads(line.removeprefix("CHECKPOINT_ARCHIVED "))
                         update("training", latest_archived_checkpoint=row["path"], saved_completed_epochs=row["epoch"])

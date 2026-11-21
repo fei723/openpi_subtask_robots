@@ -5,6 +5,7 @@ import dataclasses
 import functools
 import importlib.util
 import json
+import math
 import os
 import shutil
 import time
@@ -28,7 +29,7 @@ def write_deployment_metadata(checkpoint, manifest):
     adapter = checkpoint / "adapter"
     adapter.mkdir(exist_ok=True)
     for name in (
-        "config.py", "model.py", "prepare.py", "dataset.py", "infer.py",
+        "bbox.py", "config.py", "model.py", "prepare.py", "dataset.py", "infer.py",
         "epoch_schedule.py", "visual_preprocessing.py", "serve_washcrop.py",
         "pi05_washcrop_rxmotion.py", "pi05_washcrop_rxmotion.json",
         "pi05_task4_rightcrop_rxmotion.py",
@@ -41,6 +42,7 @@ def run(settings, resume):
     import jax
     import numpy as np
     from checkpoint_io import initialize_checkpoint_dir, save_state, restore_state
+    from bbox import load_bbox_targets
     from config import build
     from dataset import install_loader
     from openpi.training import data_loader, sharding
@@ -49,6 +51,17 @@ def run(settings, resume):
     from workbench_export import dataset_contract
 
     settings = dict(settings)
+    annotations = settings.get("bbox_annotations")
+    weight = settings.get("bbox_loss_weight")
+    weight = (0.1 if annotations else 0.0) if weight is None else weight
+    if not math.isfinite(weight) or weight < 0 or (weight > 0 and not annotations):
+        raise ValueError("BBox weight must be finite and non-negative; positive weight requires annotations")
+    settings["bbox_loss_weight"] = weight
+    bbox_targets = bbox_summary = None
+    if weight:
+        bbox_targets, bbox_summary = load_bbox_targets(settings["dataset"], annotations)
+        settings["bbox_annotation_sha256"] = bbox_summary["sha256"]
+        print("BBOX_LABELS " + json.dumps(bbox_summary), flush=True)
     settings.setdefault("checkpoint_interval_epochs", DEFAULT_CHECKPOINT_INTERVAL_EPOCHS)
     plan = training_plan(settings["dataset"], settings["batch_size"], settings.get("epochs", 10),
                          resume_completed_epochs=settings.get("resume_completed_epochs", 0),
@@ -63,7 +76,7 @@ def run(settings, resume):
         raise ValueError("Positive update/save counts required")
     print("TRAINING_PLAN " + json.dumps({**plan, "actual_steps": settings["steps"]}), flush=True)
     config = build(settings, resume)
-    install_loader(settings["dataset"])
+    install_loader(settings["dataset"], bbox_targets)
     vendor = vendor_module()
     vendor.init_logging()
     if config.batch_size % jax.device_count():
@@ -83,6 +96,17 @@ def run(settings, resume):
     )
     if settings.get("resume_completed_updates", 0) and not resuming:
         raise FileNotFoundError("Migration requires the saved full optimizer/EMA checkpoint")
+    if resuming:
+        saved = config.checkpoint_dir / str(manager.latest_step()) / "training_manifest.json"
+        if not saved.exists():
+            saved = config.checkpoint_dir / "training_manifest.json"
+        if saved.exists():
+            previous = json.loads(saved.read_text())["settings"]
+            for field, default in (("bbox_loss_weight", 0.0), ("bbox_annotation_sha256", None)):
+                if previous.get(field, default) != settings.get(field, default):
+                    raise ValueError(f"Resume requires the original bbox training settings: {field}")
+        elif weight:
+            raise FileNotFoundError("BBox resume requires the checkpoint's training manifest")
     manifest = {
         "version": 1,
         "settings": settings,
@@ -101,6 +125,8 @@ def run(settings, resume):
         "data_order": {"sampler": "epoch_seed_v1", "seed": config.seed, "resume_cursor": "state.step"},
         "dataset": dataset_contract(settings["dataset"]),
     }
+    if bbox_summary is not None:
+        manifest["bbox"] = {**bbox_summary, "weight": weight, "loss": "mean_coordinate_token_ce"}
     (config.checkpoint_dir / "training_manifest.json").write_text(json.dumps(manifest, indent=2))
     loader = data_loader.create_data_loader(config, sharding=data_shard, shuffle=True)
     actual_steps = len(loader._data_loader.torch_loader)
@@ -233,6 +259,8 @@ if __name__ == "__main__":
     p.add_argument("--dataset", required=True)
     p.add_argument("--pretrained", required=True)
     p.add_argument("--output", required=True)
+    p.add_argument("--bbox-annotations", help="Task 3 right-wrist box annotation JSON")
+    p.add_argument("--bbox-loss-weight", type=float, help="Defaults to 0.1 with annotations, otherwise 0")
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--resume-completed-epochs", type=float, default=0)

@@ -30,7 +30,7 @@ class Inputs(transforms.DataTransformFn):
             "image_mask": dict(zip(names, (masks[k] for k in CAMERAS), strict=True)),
             "state": data["state"],
         }
-        for key in ("actions", "action_valid", "prompt"):
+        for key in ("actions", "action_valid", "bbox_bins", "prompt"):
             if key in data:
                 result[key] = data[key]
         return result
@@ -62,7 +62,7 @@ class TrainConfig(cfg.TrainConfig):
 
 
 def build(settings, resume=False, checkpoint=None):
-    model = SharpaConfig(gradient_checkpointing=True)
+    model = SharpaConfig(gradient_checkpointing=True, bbox_loss_weight=settings.get("bbox_loss_weight", 0.0))
     identifier = "sharpa58_q01q99"
     if checkpoint:
         asset_root = Path(checkpoint) / "assets"

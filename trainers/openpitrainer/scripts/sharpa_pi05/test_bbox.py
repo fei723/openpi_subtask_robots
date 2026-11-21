@@ -1,0 +1,69 @@
+"""Regression checks for the annotation join, loss mask and RTC isolation."""
+
+import json
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from bbox import CAMERA, LOC_BINS, load_bbox_targets
+from model import bbox_metrics, isolate_bbox_attention
+from openpi.models.pi0 import make_attn_mask
+
+
+def test_joins_source_episode_and_frame_without_dropping_unlabeled_actions(tmp_path):
+    (tmp_path / "metadata.json").write_text(json.dumps({
+        "sources": ["/data/demo-crop"], "frames": 5,
+        "episodes": [{"source_episode": 7, "start": 0, "end": 3}, {"source_episode": 2, "start": 3, "end": 5}],
+        "visual_preprocessing": {"camera_crops": {CAMERA: {"xywh": [0, 160, 500, 500]}}},
+    }))
+    np.save(tmp_path / "anchors.npy", [0, 2, 3, 4])
+    annotation = tmp_path / "bbox.json"
+    labels = {
+        "version": 1, "dataset_id": "demo-crop", "camera": CAMERA, "image_size": [500, 500],
+        "coordinate_space": "crop_xyxy_pixels",
+        "annotations": [
+            {"episode_index": 2, "frame_index": 0, "tip_opening": [0, 250, 500, 375]},
+            {"episode_index": 7, "frame_index": 1, "pipette_nozzle": [0, 0, 10, 20]},
+        ],
+    }
+    annotation.write_text(json.dumps(labels))
+    targets, report = load_bbox_targets(tmp_path, annotation)
+    np.testing.assert_array_equal(targets[3, 1], [512, 0, 768, 1023])
+    np.testing.assert_array_equal(targets[[0, 2, 4]], -1)
+    assert report["labeled_anchors"] == 1
+    assert report["labeled_anchors_by_object"] == {"pipette_nozzle": 0, "tip_opening": 1}
+
+    labels["annotations"].append(labels["annotations"][0])
+    annotation.write_text(json.dumps(labels))
+    with pytest.raises(ValueError, match="Duplicate"):
+        load_bbox_targets(tmp_path, annotation)
+
+
+def test_coordinate_ce_ignores_unlabeled_slots():
+    logits = jnp.zeros((2, 2, 4, LOC_BINS), dtype=jnp.float32)
+    targets = jnp.full((2, 2, 4), -1).at[0, 1].set(jnp.arange(4))
+    metrics = bbox_metrics(logits, targets)
+    np.testing.assert_allclose(metrics["bbox_ce"], np.log(LOC_BINS))
+    assert metrics["bbox_boxes"] == 1
+    grads = jax.grad(lambda x: bbox_metrics(x, targets)["bbox_ce"])(logits)
+    np.testing.assert_array_equal(grads[np.asarray(targets) < 0], 0)
+    assert bbox_metrics(logits, jnp.full_like(targets, -1))["bbox_ce"] == 0
+
+
+def test_bbox_teacher_tokens_cannot_affect_existing_action_context():
+    # 3 observation tokens, 2 four-token box queries, then a 2-token action chunk.
+    original_ar = jnp.asarray([False, False, False, True, False])
+    original = make_attn_mask(jnp.ones((1, 5), bool), original_ar)[0]
+    ar = jnp.concatenate([original_ar[:3], jnp.ones(8, bool), original_ar[3:]])
+    mask = isolate_bbox_attention(make_attn_mask(jnp.ones((1, 13), bool), ar), 3)[0]
+    original_tokens = jnp.array([0, 1, 2, 11, 12])
+    np.testing.assert_array_equal(mask[original_tokens[:, None], original_tokens], original)
+    assert not np.any(mask[original_tokens, 3:11])
+    assert np.all(mask[3:11, :3])
+    assert not np.any(mask[3:7, 7:])
+    assert not np.any(mask[7:11, 3:7])
+    assert not np.any(mask[7:11, 11:])
+    np.testing.assert_array_equal(mask[3:7, 3:7], np.tril(np.ones((4, 4), bool)))
+    np.testing.assert_array_equal(mask[7:11, 7:11], np.tril(np.ones((4, 4), bool)))
