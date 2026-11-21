@@ -203,6 +203,7 @@ def run(settings, resume):
             )
         if settings.get("save_checkpoint", True) and (
             (step - settings.get("resume_completed_updates", 0)) % config.save_interval == 0
+            or (step == 1 and settings.get("save_first_update", False))
             or step == config.num_train_steps
         ):
             # Wait for enough host RAM before staging a full optimizer state.
@@ -292,6 +293,8 @@ if __name__ == "__main__":
     p.add_argument("--fsdp-devices", type=int, default=4)
     p.add_argument("--resume", action="store_true")
     p.add_argument("--save-checkpoint", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--save-first-update", action="store_true",
+                   help="Write an additional full checkpoint after the first optimizer update")
     p.add_argument("--checkpoint-min-free-gib", type=float, default=0)
     p.add_argument("--checkpoint-ram-wait-seconds", type=float, default=600)
     p.add_argument("--keep-local-checkpoint", action=argparse.BooleanOptionalAction, default=True,

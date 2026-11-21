@@ -75,6 +75,8 @@ def main(plan_path):
             command += ["--checkpoint-ram-wait-seconds", str(plan["checkpoint_ram_wait_seconds"])]
         if not plan.get("keep_local_checkpoint", True):
             command += ["--no-keep-local-checkpoint"]
+        if plan.get("save_first_update"):
+            command += ["--save-first-update"]
         if plan.get("resume_checkpoint"):
             checkpoint = Path(plan["resume_checkpoint"])
             shutil.copytree(checkpoint, checkpoint_root / checkpoint.name)
@@ -107,7 +109,12 @@ def main(plan_path):
                                            }})
                     elif line.startswith("CHECKPOINT_ARCHIVED ") and stage == "formal":
                         row = json.loads(line.removeprefix("CHECKPOINT_ARCHIVED "))
-                        update("training", latest_archived_checkpoint=row["path"], saved_completed_epochs=row["epoch"])
+                        first_save = {}
+                        if plan.get("save_first_update") and row["step"] == 1:
+                            first_save = {"checkpoint_startup_validation_status": "passed_full_oss_archive",
+                                          "first_archived_checkpoint": row["path"]}
+                        update("training", latest_archived_checkpoint=row["path"], saved_completed_epochs=row["epoch"],
+                               checkpoint_wait=None, **first_save)
                     elif line.startswith("WAIT_CHECKPOINT_RAM ") and stage == "formal":
                         update("waiting_for_checkpoint_ram", checkpoint_wait=line.strip())
                 code = process.wait()
