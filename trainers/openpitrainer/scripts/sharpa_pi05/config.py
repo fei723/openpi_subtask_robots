@@ -7,6 +7,7 @@ from pathlib import Path
 
 import flax.nnx as nnx
 import numpy as np
+from bbox import LEGACY_QUERY_IDS
 from model import SharpaConfig, SharpaWeightLoader
 from openpi import transforms
 from openpi.shared import normalize
@@ -62,7 +63,11 @@ class TrainConfig(cfg.TrainConfig):
 
 
 def build(settings, resume=False, checkpoint=None):
-    model = SharpaConfig(gradient_checkpointing=True, bbox_loss_weight=settings.get("bbox_loss_weight", 0.0))
+    model = SharpaConfig(
+        gradient_checkpointing=True,
+        bbox_loss_weight=settings.get("bbox_loss_weight", 0.0),
+        bbox_query_token_ids=tuple(tuple(query) for query in settings.get("bbox_query_token_ids", LEGACY_QUERY_IDS)),
+    )
     identifier = "sharpa58_q01q99"
     if checkpoint:
         asset_root = Path(checkpoint) / "assets"

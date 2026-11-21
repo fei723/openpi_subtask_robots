@@ -69,6 +69,12 @@ def main(plan_path):
             command += ["--bbox-annotations", str(annotations)]
         if "bbox_loss_weight" in plan:
             command += ["--bbox-loss-weight", str(plan["bbox_loss_weight"])]
+        if plan.get("checkpoint_min_free_gib"):
+            command += ["--checkpoint-min-free-gib", str(plan["checkpoint_min_free_gib"])]
+        if "checkpoint_ram_wait_seconds" in plan:
+            command += ["--checkpoint-ram-wait-seconds", str(plan["checkpoint_ram_wait_seconds"])]
+        if not plan.get("keep_local_checkpoint", True):
+            command += ["--no-keep-local-checkpoint"]
         if plan.get("resume_checkpoint"):
             checkpoint = Path(plan["resume_checkpoint"])
             shutil.copytree(checkpoint, checkpoint_root / checkpoint.name)
@@ -102,6 +108,8 @@ def main(plan_path):
                     elif line.startswith("CHECKPOINT_ARCHIVED ") and stage == "formal":
                         row = json.loads(line.removeprefix("CHECKPOINT_ARCHIVED "))
                         update("training", latest_archived_checkpoint=row["path"], saved_completed_epochs=row["epoch"])
+                    elif line.startswith("WAIT_CHECKPOINT_RAM ") and stage == "formal":
+                        update("waiting_for_checkpoint_ram", checkpoint_wait=line.strip())
                 code = process.wait()
                 if code:
                     raise subprocess.CalledProcessError(code, command + extra)

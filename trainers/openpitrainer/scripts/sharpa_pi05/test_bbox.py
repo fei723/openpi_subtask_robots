@@ -21,10 +21,10 @@ def test_joins_source_episode_and_frame_without_dropping_unlabeled_actions(tmp_p
     np.save(tmp_path / "anchors.npy", [0, 2, 3, 4])
     annotation = tmp_path / "bbox.json"
     labels = {
-        "version": 1, "dataset_id": "demo-crop", "camera": CAMERA, "image_size": [500, 500],
+        "version": 2, "dataset_id": "demo-crop", "camera": CAMERA, "image_size": [500, 500],
         "coordinate_space": "crop_xyxy_pixels",
         "annotations": [
-            {"episode_index": 2, "frame_index": 0, "tip_opening": [0, 250, 500, 375]},
+            {"episode_index": 2, "frame_index": 0, "target_tip_in_rack": [0, 250, 500, 375]},
             {"episode_index": 7, "frame_index": 1, "pipette_nozzle": [0, 0, 10, 20]},
         ],
     }
@@ -33,7 +33,7 @@ def test_joins_source_episode_and_frame_without_dropping_unlabeled_actions(tmp_p
     np.testing.assert_array_equal(targets[3, 1], [512, 0, 768, 1023])
     np.testing.assert_array_equal(targets[[0, 2, 4]], -1)
     assert report["labeled_anchors"] == 1
-    assert report["labeled_anchors_by_object"] == {"pipette_nozzle": 0, "tip_opening": 1}
+    assert report["labeled_anchors_by_object"] == {"pipette_nozzle": 0, "target_tip_in_rack": 1}
 
     labels["annotations"].append(labels["annotations"][0])
     annotation.write_text(json.dumps(labels))
@@ -53,17 +53,17 @@ def test_coordinate_ce_ignores_unlabeled_slots():
 
 
 def test_bbox_teacher_tokens_cannot_affect_existing_action_context():
-    # 3 observation tokens, 2 four-token box queries, then a 2-token action chunk.
+    # Two different-length query blocks between observation and actions.
     original_ar = jnp.asarray([False, False, False, True, False])
     original = make_attn_mask(jnp.ones((1, 5), bool), original_ar)[0]
-    ar = jnp.concatenate([original_ar[:3], jnp.ones(8, bool), original_ar[3:]])
-    mask = isolate_bbox_attention(make_attn_mask(jnp.ones((1, 13), bool), ar), 3)[0]
-    original_tokens = jnp.array([0, 1, 2, 11, 12])
+    ar = jnp.concatenate([original_ar[:3], jnp.ones(13, bool), original_ar[3:]])
+    mask = isolate_bbox_attention(make_attn_mask(jnp.ones((1, 18), bool), ar), 3, (5, 8))[0]
+    original_tokens = jnp.array([0, 1, 2, 16, 17])
     np.testing.assert_array_equal(mask[original_tokens[:, None], original_tokens], original)
-    assert not np.any(mask[original_tokens, 3:11])
-    assert np.all(mask[3:11, :3])
-    assert not np.any(mask[3:7, 7:])
-    assert not np.any(mask[7:11, 3:7])
-    assert not np.any(mask[7:11, 11:])
-    np.testing.assert_array_equal(mask[3:7, 3:7], np.tril(np.ones((4, 4), bool)))
-    np.testing.assert_array_equal(mask[7:11, 7:11], np.tril(np.ones((4, 4), bool)))
+    assert not np.any(mask[original_tokens, 3:16])
+    assert np.all(mask[3:16, :3])
+    assert not np.any(mask[3:8, 8:])
+    assert not np.any(mask[8:16, 3:8])
+    assert not np.any(mask[8:16, 16:])
+    np.testing.assert_array_equal(mask[3:8, 3:8], np.tril(np.ones((5, 5), bool)))
+    np.testing.assert_array_equal(mask[8:16, 8:16], np.tril(np.ones((8, 8), bool)))

@@ -42,7 +42,7 @@ def run(settings, resume):
     import jax
     import numpy as np
     from checkpoint_io import initialize_checkpoint_dir, save_state, restore_state
-    from bbox import load_bbox_targets
+    from bbox import LEGACY_QUERY_IDS, encode_bbox_queries, load_bbox_targets
     from config import build
     from dataset import install_loader
     from openpi.training import data_loader, sharding
@@ -51,6 +51,10 @@ def run(settings, resume):
     from workbench_export import dataset_contract
 
     settings = dict(settings)
+    minimum_checkpoint_ram = settings.get("checkpoint_min_free_gib", 0)
+    checkpoint_ram_wait = settings.get("checkpoint_ram_wait_seconds", 600)
+    if any(not math.isfinite(value) or value < 0 for value in (minimum_checkpoint_ram, checkpoint_ram_wait)):
+        raise ValueError("Checkpoint memory and wait limits must be finite and non-negative")
     annotations = settings.get("bbox_annotations")
     weight = settings.get("bbox_loss_weight")
     weight = (0.1 if annotations else 0.0) if weight is None else weight
@@ -61,6 +65,7 @@ def run(settings, resume):
     if weight:
         bbox_targets, bbox_summary = load_bbox_targets(settings["dataset"], annotations)
         settings["bbox_annotation_sha256"] = bbox_summary["sha256"]
+        settings["bbox_query_token_ids"] = encode_bbox_queries(bbox_summary["version"])
         print("BBOX_LABELS " + json.dumps(bbox_summary), flush=True)
     settings.setdefault("checkpoint_interval_epochs", DEFAULT_CHECKPOINT_INTERVAL_EPOCHS)
     plan = training_plan(settings["dataset"], settings["batch_size"], settings.get("epochs", 10),
@@ -105,6 +110,10 @@ def run(settings, resume):
             for field, default in (("bbox_loss_weight", 0.0), ("bbox_annotation_sha256", None)):
                 if previous.get(field, default) != settings.get(field, default):
                     raise ValueError(f"Resume requires the original bbox training settings: {field}")
+            if weight:
+                previous_queries = previous.get("bbox_query_token_ids", LEGACY_QUERY_IDS)
+                if tuple(tuple(query) for query in previous_queries) != settings["bbox_query_token_ids"]:
+                    raise ValueError("Resume requires the original bbox queries")
         elif weight:
             raise FileNotFoundError("BBox resume requires the checkpoint's training manifest")
     manifest = {
@@ -197,23 +206,28 @@ def run(settings, resume):
             or step == config.num_train_steps
         ):
             # Wait for enough host RAM before staging a full optimizer state.
-            minimum = settings.get("checkpoint_min_free_gib", 0)
-            if minimum:
+            if minimum_checkpoint_ram:
                 import ctypes
                 import gc
 
                 gc.collect()
                 ctypes.CDLL(None).malloc_trim(0)
+                deadline = time.monotonic() + checkpoint_ram_wait
                 while True:
                     available = next(
                         int(line.split()[1]) * 1024
                         for line in Path("/proc/meminfo").read_text().splitlines()
                         if line.startswith("MemAvailable:")
                     )
-                    if available >= minimum * 2**30:
+                    if available >= minimum_checkpoint_ram * 2**30:
                         break
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(
+                            f"Checkpoint {step}: host memory {available / 2**30:.1f} GiB, "
+                            f"requires {minimum_checkpoint_ram:g} GiB available"
+                        )
                     print(
-                        f"WAIT_CHECKPOINT_RAM available_GiB={available / 2**30:.1f} required_GiB={minimum}",
+                        f"WAIT_CHECKPOINT_RAM available_GiB={available / 2**30:.1f} required_GiB={minimum_checkpoint_ram}",
                         flush=True,
                     )
                     time.sleep(10)
@@ -227,9 +241,10 @@ def run(settings, resume):
                                    completed_step=step, steps_per_epoch=plan["steps_per_epoch"],
                                    resume_completed_epochs=settings.get("resume_completed_epochs", 0),
                                    resume_completed_updates=settings.get("resume_completed_updates", 0))
-                # Every epoch remains on OSS; retain just the latest local full state.
+                # Keep the final local checkpoint for deployment metadata. An
+                # archived intermediate save can release its tmpfs immediately.
                 for old in manager.all_steps():
-                    if old != step:
+                    if old != step or (not settings.get("keep_local_checkpoint", True) and step < config.num_train_steps):
                         manager.delete(old)
                 manager.wait_until_finished()
         if step < config.num_train_steps:
@@ -278,6 +293,9 @@ if __name__ == "__main__":
     p.add_argument("--resume", action="store_true")
     p.add_argument("--save-checkpoint", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--checkpoint-min-free-gib", type=float, default=0)
+    p.add_argument("--checkpoint-ram-wait-seconds", type=float, default=600)
+    p.add_argument("--keep-local-checkpoint", action=argparse.BooleanOptionalAction, default=True,
+                   help="Keep the latest archived intermediate checkpoint in local storage")
     args = vars(p.parse_args())
     resume = args.pop("resume")
     run(args, resume)

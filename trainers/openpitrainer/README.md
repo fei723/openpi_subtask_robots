@@ -103,24 +103,27 @@ python -u scripts/sharpa_pi05/train.py \
 ## Task 3 右腕框监督
 
 在同一份 DemoCrop 数据上联合训练 PI05 RTC 动作和目标框。坐标按 PaliGemma 的
-`ymin, xmin, ymax, xmax` 顺序量化成 1,024 档，分别预测喷嘴和目标枪头开口。
+`ymin, xmin, ymax, xmax` 顺序量化成 1,024 档，分别预测枪体的喷嘴和架上的目标枪头。
+训练代码为两个框分别加上 `Locate the pipette nozzle.` 与
+`Locate the target pipette tip still in the rack.`，动作分支继续接收数据集的任务指令。
 动作专家通过原来的 RTC 路径计算 loss。框标签只提供给负责预测该框的 VLM token。
 动作推理仍使用现有服务入口和 checkpoint 格式。
 
 标注 JSON 与已准备数据的源数据集名匹配。每条记录使用该 LeRobot 数据集的
 `episode_index` 和从 0 开始的 `frame_index`。坐标是**存盘右腕裁剪图**里的
 `[xmin, ymin, xmax, ymax]` 像素边界，`image_size` 是 `[宽, 高]`。
-框不可见或没有标注时写 `null` 或省略该对象，该帧仍参与动作训练。以下数字仅作格式示例。
+透明枪头装上后，`target_tip_in_rack` 留空。框不可见或没有标注时写 `null` 或省略该对象，
+该帧仍参与动作训练。以下数字仅作格式示例。
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "dataset_id": "t03_attach_pipette_tip-demo-crop500-leftpad",
   "camera": "right_wrist_color",
   "image_size": [500, 500],
   "coordinate_space": "crop_xyxy_pixels",
   "annotations": [
-    {"episode_index": 0, "frame_index": 12, "pipette_nozzle": [80, 40, 107, 77], "tip_opening": null}
+    {"episode_index": 0, "frame_index": 12, "pipette_nozzle": [80, 40, 107, 77], "target_tip_in_rack": null}
   ]
 }
 ```
@@ -139,6 +142,11 @@ python -u scripts/sharpa_pi05/train.py \
 训练日志分别记录 `loss_action`、`bbox_ce`、`bbox_token_accuracy` 和 `bbox_boxes`。
 总 loss 为 `loss_action + 0.1 × bbox_ce`，CE 按全局批次的有效坐标 token 平均。
 同数据跑动作对照可设置 `--bbox-loss-weight 0`。
+
+使用共享内存暂存权重时，按节点可用内存配置 `--checkpoint-min-free-gib` 和
+`--checkpoint-ram-wait-seconds`。有 `--archive` 时可加 `--no-keep-local-checkpoint`，
+归档完成后释放本机的中间 checkpoint。训练计划也支持对应的 `checkpoint_min_free_gib`、
+`checkpoint_ram_wait_seconds` 和 `keep_local_checkpoint` 字段。
 
 ## 输出
 
