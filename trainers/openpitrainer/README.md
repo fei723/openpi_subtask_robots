@@ -148,6 +148,14 @@ python -u scripts/sharpa_pi05/train.py \
 归档完成后释放本机的中间 checkpoint。训练计划也支持对应的 `checkpoint_min_free_gib`、
 `checkpoint_ram_wait_seconds` 和 `keep_local_checkpoint` 字段。
 
+## Task 4 右腕框监督
+
+Task 4 使用原始三路 RGB。框标在全幅右腕图，按模型实际使用的等比缩放和填充变换坐标。
+11 月 21 日的数据使用标注格式 `version: 3`、`image_size: [1280, 720]` 和
+`coordinate_space: "full_image_xyxy_pixels"`，每帧可标 `pipette_tip`（已装的吸头）、
+`vial_mouth`（试剂瓶口）、`plate_well`（孔板左上角小孔）。没有标注的对象跳过框的交叉熵。
+使用上面相同的 `bbox.py` 和 `train.py` 入口，前者会检查标注图像尺寸和 episode/帧号。
+
 ## 输出
 
 ```text

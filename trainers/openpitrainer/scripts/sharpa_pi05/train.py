@@ -275,7 +275,7 @@ if __name__ == "__main__":
     p.add_argument("--dataset", required=True)
     p.add_argument("--pretrained", required=True)
     p.add_argument("--output", required=True)
-    p.add_argument("--bbox-annotations", help="Task 3 right-wrist box annotation JSON")
+    p.add_argument("--bbox-annotations", help="Right-wrist box annotation JSON")
     p.add_argument("--bbox-loss-weight", type=float, help="Defaults to 0.1 with annotations, otherwise 0")
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--epochs", type=int, default=10)

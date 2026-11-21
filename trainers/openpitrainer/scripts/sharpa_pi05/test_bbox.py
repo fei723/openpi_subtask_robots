@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from bbox import CAMERA, LOC_BINS, load_bbox_targets
+from bbox import CAMERA, LOC_BINS, TASK4_OBJECTS, load_bbox_targets
 from model import bbox_metrics, isolate_bbox_attention
 from openpi.models.pi0 import make_attn_mask
 
@@ -50,6 +50,33 @@ def test_coordinate_ce_ignores_unlabeled_slots():
     grads = jax.grad(lambda x: bbox_metrics(x, targets)["bbox_ce"])(logits)
     np.testing.assert_array_equal(grads[np.asarray(targets) < 0], 0)
     assert bbox_metrics(logits, jnp.full_like(targets, -1))["bbox_ce"] == 0
+
+
+def test_task4_targets_use_three_objects_and_letterboxed_pixel_coordinates(tmp_path):
+    source = tmp_path / "task4-demo"
+    (source / "meta").mkdir(parents=True)
+    (source / "meta/info.json").write_text(json.dumps({
+        "features": {f"observation.images.{CAMERA}": {"shape": [720, 1280, 3]}},
+    }))
+    (tmp_path / "metadata.json").write_text(json.dumps({
+        "sources": [str(source)], "frames": 2,
+        "episodes": [{"source_episode": 0, "start": 0, "end": 2}],
+    }))
+    np.save(tmp_path / "anchors.npy", [0, 1])
+    annotation = tmp_path / "bbox.json"
+    annotation.write_text(json.dumps({
+        "version": 3, "dataset_id": source.name, "camera": CAMERA,
+        "image_size": [1280, 720], "coordinate_space": "full_image_xyxy_pixels",
+        "annotations": [
+            {"episode_index": 0, "frame_index": 0, "pipette_tip": [0, 0, 1280, 720],
+             "vial_mouth": [320, 0, 640, 360], "plate_well": [640, 360, 1280, 720]},
+        ],
+    }))
+    bins, report = load_bbox_targets(tmp_path, annotation)
+    # Image letterboxes to 224x126 with 49 blank rows above and below.
+    np.testing.assert_array_equal(bins[0], [[224, 0, 800, 1023], [224, 256, 512, 512], [512, 512, 800, 1023]])
+    np.testing.assert_array_equal(bins[1], -1)
+    assert report["labeled_anchors_by_object"] == dict.fromkeys(TASK4_OBJECTS, 1)
 
 
 def test_bbox_teacher_tokens_cannot_affect_existing_action_context():

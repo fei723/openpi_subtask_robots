@@ -1,4 +1,4 @@
-"""Task 3 right-wrist box supervision for an existing prepared dataset."""
+"""Right-wrist box supervision for prepared Tianji + Sharpa datasets."""
 
 import argparse
 import hashlib
@@ -17,6 +17,14 @@ OBJECT_QUERIES = (
     "Locate the pipette nozzle.",
     "Locate the target pipette tip still in the rack.",
 )
+TASK4_OBJECTS = ("pipette_tip", "vial_mouth", "plate_well")
+TASK4_QUERIES = (
+    "Locate the disposable tip attached to the pipette.",
+    "Locate the opening of the reagent vial.",
+    "Locate the upper-left well of the plate.",
+)
+BOX_OBJECTS = {1: LEGACY_OBJECTS, 2: OBJECTS, 3: TASK4_OBJECTS}
+BOX_QUERIES = {1: ("nozzle", "opening"), 2: OBJECT_QUERIES, 3: TASK4_QUERIES}
 LOC_START = 256000
 LOC_BINS = 1024
 COORDS = 4
@@ -33,7 +41,31 @@ def encode_bbox_queries(version):
     tokenizer = sentencepiece.SentencePieceProcessor(model_file=str(path))
     if any(tokenizer.piece_to_id(f"<loc{i:04d}>") != LOC_START + i for i in range(LOC_BINS)):
         raise ValueError("BBox supervision requires the PaliGemma coordinate-token vocabulary")
-    return tuple(tuple(tokenizer.encode(query)) for query in OBJECT_QUERIES)
+    return tuple(tuple(tokenizer.encode(query)) for query in BOX_QUERIES[version])
+
+
+def _box_geometry(labels, metadata, source, crop):
+    width, height = labels["image_size"]
+    if labels["version"] != 3:
+        if (not crop or crop["xywh"][2:] != [width, height] or width != height
+                or labels["coordinate_space"] != "crop_xyxy_pixels"):
+            raise ValueError("Task 3 bbox labels require the matching square right-wrist crop")
+        return np.ones(4), np.zeros(4), np.asarray([width, height] * 2)
+
+    info = json.loads((Path(source) / "meta/info.json").read_text())
+    actual_height, actual_width, _ = info["features"][f"observation.images.{CAMERA}"]["shape"]
+    policy = metadata.get("visual_preprocessing", {})
+    if (crop or policy.get("camera_sources", {}).get(CAMERA, CAMERA) != CAMERA
+            or [width, height] != [actual_width, actual_height]
+            or width < 1 or height < 1 or labels["coordinate_space"] != "full_image_xyxy_pixels"):
+        raise ValueError("Task 4 bbox labels require the original right-wrist image and its pixel size")
+    # Match OpenPI's ResizeImages(224, 224): PIL resize followed by centered padding.
+    model_size = 224
+    ratio = max(width / model_size, height / model_size)
+    resized_width, resized_height = int(width / ratio), int(height / ratio)
+    pad_x, pad_y = (model_size - resized_width) // 2, (model_size - resized_height) // 2
+    return (np.asarray([resized_width / width, resized_height / height] * 2),
+            np.asarray([pad_x, pad_y] * 2), np.full(4, model_size))
 
 
 def load_bbox_targets(dataset, annotations):
@@ -42,24 +74,22 @@ def load_bbox_targets(dataset, annotations):
     raw = Path(annotations).read_bytes()
     labels = json.loads(raw)
     version = labels.get("version")
-    objects = LEGACY_OBJECTS if version == 1 else OBJECTS
+    if version not in BOX_OBJECTS:
+        raise ValueError(f"Unsupported bbox schema: {version}")
+    objects = BOX_OBJECTS[version]
     crop_policy = metadata.get("visual_preprocessing", {})
     crop = crop_policy.get("camera_crops", {}).get(CAMERA)
     sources = metadata["sources"]
     if (
-        version not in (1, 2)
-        or labels.get("camera") != CAMERA
+        labels.get("camera") != CAMERA
         or len(sources) != 1
         or labels.get("dataset_id") != Path(sources[0]).name
         or not camera_enabled(crop_policy, CAMERA)
-        or not crop
-        or crop["xywh"][2] != crop["xywh"][3]
-        or labels.get("image_size") != crop["xywh"][2:]
-        or labels.get("coordinate_space") != "crop_xyxy_pixels"
     ):
-        raise ValueError("BBox labels must match the prepared single-source right-wrist crop and its pixel size")
+        raise ValueError("BBox labels must match the prepared single-source right-wrist view")
 
     size = np.asarray(labels["image_size"] * 2)
+    scale, offset, model_size = _box_geometry(labels, metadata, sources[0], crop)
     episodes = {ep["source_episode"]: ep for ep in metadata["episodes"]}
     targets = np.full((metadata["frames"], len(objects), COORDS), -1, dtype=np.int32)
     seen = set()
@@ -85,7 +115,7 @@ def load_bbox_targets(dataset, annotations):
                     or np.any(box < 0) or np.any(box > size) or np.any(box[2:] <= box[:2])):
                 raise ValueError(f"Invalid {name} xyxy at episode {episode_id}, frame {frame_id}")
             # PaliGemma serializes boxes as ymin, xmin, ymax, xmax.
-            quantized = np.clip(np.floor(box / size * LOC_BINS), 0, LOC_BINS - 1)
+            quantized = np.clip(np.floor((box * scale + offset) / model_size * LOC_BINS), 0, LOC_BINS - 1)
             targets[index, slot] = quantized[[1, 0, 3, 2]]
 
     anchors = np.load(dataset / "anchors.npy", mmap_mode="r")
@@ -99,7 +129,7 @@ def load_bbox_targets(dataset, annotations):
         "dataset_id": labels["dataset_id"],
         "camera": CAMERA,
         "objects": list(objects),
-        "queries": list(OBJECT_QUERIES) if version == 2 else ["nozzle", "opening"],
+        "queries": list(BOX_QUERIES[version]),
         "image_size": labels["image_size"],
         "train_anchors": len(anchors),
         "labeled_anchors": count,

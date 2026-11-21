@@ -11,7 +11,7 @@ from openpi.models import model as base
 from openpi.models import pi0, pi0_config
 from openpi.training import weight_loaders
 
-from bbox import COORDS, LEGACY_QUERY_IDS, LOC_BINS, LOC_START, OBJECTS
+from bbox import COORDS, LEGACY_QUERY_IDS, LOC_BINS, LOC_START
 
 
 @struct.dataclass
@@ -102,8 +102,9 @@ class SharpaPi0(pi0.Pi0):
         if valid is None or valid.shape != actions.shape[:2] or actions.shape[-1] != 58:
             raise ValueError("Expected 58-D actions and [B,H] action_valid")
         targets = observation.bbox_bins if self.bbox_loss_weight else None
-        if self.bbox_loss_weight and (targets is None or targets.shape != (len(actions), len(OBJECTS), COORDS)):
-            raise ValueError("BBox supervision requires [B,2,4] coordinate bins")
+        expected_boxes = (len(actions), len(self.bbox_query_token_ids), COORDS)
+        if self.bbox_loss_weight and (targets is None or targets.shape != expected_boxes):
+            raise ValueError(f"BBox supervision requires {expected_boxes} coordinate bins")
         prep_rng, noise_rng, time_rng, delay_rng = jax.random.split(rng, 4)
         observation = base.preprocess_observation(prep_rng, observation, train=train)
         shape = actions.shape[:-2]
