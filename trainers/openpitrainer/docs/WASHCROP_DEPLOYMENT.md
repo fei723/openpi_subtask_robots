@@ -50,3 +50,18 @@ python adapter/pi05_task4_rightcrop_rxmotion.py --host MODEL_SERVER --port 8000
 `data/TJ_sharpa/tools/validate_task4_dual_right_view.py`。它读取新数据集
 `meta/training_selection.json` 和 `meta/temporal_quality.json`，使用本分支
 `prepare.py`、`dataset.py` 生成独立关节58维缓存和归一化统计。
+
+## T03 demo：左槽局部＋右槽全图＋BBox
+
+任务3的此视角版本保留头部原图、右腕原图，将已有右腕500×500裁剪图放到左腕模型槽位。
+三路模型图像mask均为true；物理相机仍只需要头部和原始720p右腕。
+`camera_sources={"left_wrist_color":"right_wrist_color"}`，裁剪仍为`[0,160,500,500]`。
+服务端和RxMotion客户端沿用`serve_washcrop.py`、`pi05_washcrop_rxmotion.py`。
+它们从同一原始右腕帧生成左槽crop，保留右槽全图；训练读取已落盘crop。
+
+BBox schema4将监督相机指定为`left_wrist_color`。沿用schema2的两个对象和全部500×500像素坐标，
+查询明确指向close-up图像。读取器会验证左槽映射、crop尺寸及右槽全图，避免把crop坐标用于全图。
+schema1/2/3的既有行为保持可读取。坐标辅助损失仍与动作上下文隔离。
+
+新实验从原始发布`pi05_base`开始，fresh optimizer/schedule/update计数，
+4卡H20、每卡16/global64，10个实际epoch，每0.2实际epoch保存，首个更新额外验证完整归档。

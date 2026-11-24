@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from bbox import CAMERA, LOC_BINS, TASK4_OBJECTS, load_bbox_targets
+from bbox import CAMERA, LEFT_CROP_CAMERA, LOC_BINS, TASK4_OBJECTS, load_bbox_targets
 from model import bbox_metrics, isolate_bbox_attention
 from openpi.models.pi0 import make_attn_mask
 
@@ -94,3 +94,50 @@ def test_bbox_teacher_tokens_cannot_affect_existing_action_context():
     assert not np.any(mask[8:16, 16:])
     np.testing.assert_array_equal(mask[3:8, 3:8], np.tril(np.ones((5, 5), bool)))
     np.testing.assert_array_equal(mask[8:16, 8:16], np.tril(np.ones((8, 8), bool)))
+
+
+def test_left_crop_targets_reuse_coordinates_and_reject_wrong_view(tmp_path):
+    source = tmp_path / "task3-dual"
+    (source / "meta").mkdir(parents=True)
+    (source / "meta/info.json").write_text(json.dumps({
+        "features": {
+            f"observation.images.{LEFT_CROP_CAMERA}": {"shape": [500, 500, 3]},
+            f"observation.images.{CAMERA}": {"shape": [720, 1280, 3]},
+        },
+    }))
+    policy = {
+        "camera_masks": {LEFT_CROP_CAMERA: True, CAMERA: True},
+        "camera_sources": {LEFT_CROP_CAMERA: CAMERA},
+        "camera_crops": {LEFT_CROP_CAMERA: {"source_shape": [720, 1280, 3], "xywh": [0, 160, 500, 500]}},
+    }
+    metadata = {
+        "sources": [str(source)], "frames": 2,
+        "episodes": [{"source_episode": 3, "start": 0, "end": 2}],
+        "visual_preprocessing": policy,
+    }
+    (tmp_path / "metadata.json").write_text(json.dumps(metadata))
+    np.save(tmp_path / "anchors.npy", [0, 1])
+    annotation = tmp_path / "bbox.json"
+    labels = {
+        "version": 4, "dataset_id": source.name, "camera": LEFT_CROP_CAMERA,
+        "image_size": [500, 500], "coordinate_space": "crop_xyxy_pixels",
+        "annotations": [{"episode_index": 3, "frame_index": 0,
+                         "pipette_nozzle": [0, 250, 500, 375]}],
+    }
+    annotation.write_text(json.dumps(labels))
+    targets, report = load_bbox_targets(tmp_path, annotation)
+    np.testing.assert_array_equal(targets[0, 0], [512, 0, 768, 1023])
+    np.testing.assert_array_equal(targets[1], -1)
+    assert report["camera"] == LEFT_CROP_CAMERA
+    assert all("close-up image" in query for query in report["queries"])
+
+    labels["camera"] = CAMERA
+    annotation.write_text(json.dumps(labels))
+    with pytest.raises(ValueError, match="camera view"):
+        load_bbox_targets(tmp_path, annotation)
+    labels["camera"] = LEFT_CROP_CAMERA
+    annotation.write_text(json.dumps(labels))
+    policy["camera_sources"] = {}
+    (tmp_path / "metadata.json").write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match="left crop"):
+        load_bbox_targets(tmp_path, annotation)

@@ -23,8 +23,13 @@ TASK4_QUERIES = (
     "Locate the opening of the reagent vial.",
     "Locate the upper-left well of the plate.",
 )
-BOX_OBJECTS = {1: LEGACY_OBJECTS, 2: OBJECTS, 3: TASK4_OBJECTS}
-BOX_QUERIES = {1: ("nozzle", "opening"), 2: OBJECT_QUERIES, 3: TASK4_QUERIES}
+LEFT_CROP_CAMERA = "left_wrist_color"
+LEFT_CROP_QUERIES = (
+    "Locate the pipette nozzle in the close-up image.",
+    "Locate the target pipette tip still in the rack in the close-up image.",
+)
+BOX_OBJECTS = {1: LEGACY_OBJECTS, 2: OBJECTS, 3: TASK4_OBJECTS, 4: OBJECTS}
+BOX_QUERIES = {1: ("nozzle", "opening"), 2: OBJECT_QUERIES, 3: TASK4_QUERIES, 4: LEFT_CROP_QUERIES}
 LOC_START = 256000
 LOC_BINS = 1024
 COORDS = 4
@@ -46,6 +51,18 @@ def encode_bbox_queries(version):
 
 def _box_geometry(labels, metadata, source, crop):
     width, height = labels["image_size"]
+    if labels["version"] == 4:
+        info = json.loads((Path(source) / "meta/info.json").read_text())
+        policy = metadata.get("visual_preprocessing", {})
+        if (policy.get("camera_sources", {}).get(LEFT_CROP_CAMERA) != CAMERA
+                or not camera_enabled(policy, CAMERA)
+                or not crop or crop["xywh"][2:] != [width, height] or width != height
+                or labels["coordinate_space"] != "crop_xyxy_pixels"
+                or info["features"][f"observation.images.{LEFT_CROP_CAMERA}"]["shape"] != [height, width, 3]
+                or info["features"][f"observation.images.{CAMERA}"]["shape"] != crop["source_shape"]
+                or CAMERA in policy.get("camera_crops", {})):
+            raise ValueError("Task 3 left-crop boxes require a left crop from the full right-wrist camera")
+        return np.ones(4), np.zeros(4), np.asarray([width, height] * 2)
     if labels["version"] != 3:
         if (not crop or crop["xywh"][2:] != [width, height] or width != height
                 or labels["coordinate_space"] != "crop_xyxy_pixels"):
@@ -76,17 +93,18 @@ def load_bbox_targets(dataset, annotations):
     version = labels.get("version")
     if version not in BOX_OBJECTS:
         raise ValueError(f"Unsupported bbox schema: {version}")
+    camera = LEFT_CROP_CAMERA if version == 4 else CAMERA
     objects = BOX_OBJECTS[version]
     crop_policy = metadata.get("visual_preprocessing", {})
-    crop = crop_policy.get("camera_crops", {}).get(CAMERA)
+    crop = crop_policy.get("camera_crops", {}).get(camera)
     sources = metadata["sources"]
     if (
-        labels.get("camera") != CAMERA
+        labels.get("camera") != camera
         or len(sources) != 1
         or labels.get("dataset_id") != Path(sources[0]).name
-        or not camera_enabled(crop_policy, CAMERA)
+        or not camera_enabled(crop_policy, camera)
     ):
-        raise ValueError("BBox labels must match the prepared single-source right-wrist view")
+        raise ValueError("BBox labels must match their prepared single-source camera view")
 
     size = np.asarray(labels["image_size"] * 2)
     scale, offset, model_size = _box_geometry(labels, metadata, sources[0], crop)
@@ -127,7 +145,7 @@ def load_bbox_targets(dataset, annotations):
         "sha256": hashlib.sha256(raw).hexdigest(),
         "version": version,
         "dataset_id": labels["dataset_id"],
-        "camera": CAMERA,
+        "camera": camera,
         "objects": list(objects),
         "queries": list(BOX_QUERIES[version]),
         "image_size": labels["image_size"],
