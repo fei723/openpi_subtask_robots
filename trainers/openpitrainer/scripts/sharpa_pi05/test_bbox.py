@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from bbox import CAMERA, LEFT_CROP_CAMERA, LOC_BINS, TASK4_OBJECTS, load_bbox_targets
+from bbox import CAMERA, HEAD_CAMERA, LEFT_CROP_CAMERA, LOC_BINS, TASK4_OBJECTS, load_bbox_targets
 from model import bbox_metrics, isolate_bbox_attention
 from openpi.models.pi0 import make_attn_mask
 
@@ -140,4 +140,37 @@ def test_left_crop_targets_reuse_coordinates_and_reject_wrong_view(tmp_path):
     policy["camera_sources"] = {}
     (tmp_path / "metadata.json").write_text(json.dumps(metadata))
     with pytest.raises(ValueError, match="left crop"):
+        load_bbox_targets(tmp_path, annotation)
+
+
+def test_openbag_head_targets_support_one_object_and_full_image_padding(tmp_path):
+    source = tmp_path / "openbag"
+    (source / "meta").mkdir(parents=True)
+    (source / "meta/info.json").write_text(json.dumps({
+        "features": {f"observation.images.{HEAD_CAMERA}": {"shape": [720, 1280, 3]}},
+    }))
+    (tmp_path / "metadata.json").write_text(json.dumps({
+        "sources": [str(source)], "frames": 3,
+        "episodes": [{"source_episode": 1, "start": 0, "end": 3}],
+    }))
+    np.save(tmp_path / "anchors.npy", [0, 1, 2])
+    annotation = tmp_path / "bbox.json"
+    labels = {
+        "version": 5, "dataset_id": source.name, "camera": HEAD_CAMERA,
+        "image_size": [1280, 720], "coordinate_space": "full_image_xyxy_pixels",
+        # The producer's inclusive [0,0,1279,719] is converted to exclusive
+        # [0,0,1280,720] by the annotation importer before this reader.
+        "annotations": [{"episode_index": 1, "frame_index": 0,
+                         "bag_top_opening": [0, 0, 1280, 720]}],
+    }
+    annotation.write_text(json.dumps(labels))
+    bins, report = load_bbox_targets(tmp_path, annotation)
+    assert bins.shape == (3, 1, 4)
+    np.testing.assert_array_equal(bins[0, 0], [224, 0, 800, 1023])
+    np.testing.assert_array_equal(bins[1:], -1)
+    assert report["objects"] == ["bag_top_opening"] and report["camera"] == HEAD_CAMERA
+    assert report["labeled_anchors_by_object"] == {"bag_top_opening": 1}
+    labels["camera"] = CAMERA
+    annotation.write_text(json.dumps(labels))
+    with pytest.raises(ValueError, match="camera view"):
         load_bbox_targets(tmp_path, annotation)

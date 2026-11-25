@@ -1,4 +1,4 @@
-"""Right-wrist box supervision for prepared Tianji + Sharpa datasets."""
+"""Camera-specific box supervision for prepared Tianji + Sharpa datasets."""
 
 import argparse
 import hashlib
@@ -28,8 +28,11 @@ LEFT_CROP_QUERIES = (
     "Locate the pipette nozzle in the close-up image.",
     "Locate the target pipette tip still in the rack in the close-up image.",
 )
-BOX_OBJECTS = {1: LEGACY_OBJECTS, 2: OBJECTS, 3: TASK4_OBJECTS, 4: OBJECTS}
-BOX_QUERIES = {1: ("nozzle", "opening"), 2: OBJECT_QUERIES, 3: TASK4_QUERIES, 4: LEFT_CROP_QUERIES}
+HEAD_CAMERA = "head_color"
+OPENBAG_OBJECTS = ("bag_top_opening",)
+OPENBAG_QUERIES = ("Locate the opening of the transparent bag in the head camera image.",)
+BOX_OBJECTS = {1: LEGACY_OBJECTS, 2: OBJECTS, 3: TASK4_OBJECTS, 4: OBJECTS, 5: OPENBAG_OBJECTS}
+BOX_QUERIES = {1: ("nozzle", "opening"), 2: OBJECT_QUERIES, 3: TASK4_QUERIES, 4: LEFT_CROP_QUERIES, 5: OPENBAG_QUERIES}
 LOC_START = 256000
 LOC_BINS = 1024
 COORDS = 4
@@ -63,19 +66,20 @@ def _box_geometry(labels, metadata, source, crop):
                 or CAMERA in policy.get("camera_crops", {})):
             raise ValueError("Task 3 left-crop boxes require a left crop from the full right-wrist camera")
         return np.ones(4), np.zeros(4), np.asarray([width, height] * 2)
-    if labels["version"] != 3:
+    if labels["version"] not in (3, 5):
         if (not crop or crop["xywh"][2:] != [width, height] or width != height
                 or labels["coordinate_space"] != "crop_xyxy_pixels"):
             raise ValueError("Task 3 bbox labels require the matching square right-wrist crop")
         return np.ones(4), np.zeros(4), np.asarray([width, height] * 2)
 
     info = json.loads((Path(source) / "meta/info.json").read_text())
-    actual_height, actual_width, _ = info["features"][f"observation.images.{CAMERA}"]["shape"]
+    camera = HEAD_CAMERA if labels["version"] == 5 else CAMERA
+    actual_height, actual_width, _ = info["features"][f"observation.images.{camera}"]["shape"]
     policy = metadata.get("visual_preprocessing", {})
-    if (crop or policy.get("camera_sources", {}).get(CAMERA, CAMERA) != CAMERA
+    if (crop or policy.get("camera_sources", {}).get(camera, camera) != camera
             or [width, height] != [actual_width, actual_height]
             or width < 1 or height < 1 or labels["coordinate_space"] != "full_image_xyxy_pixels"):
-        raise ValueError("Task 4 bbox labels require the original right-wrist image and its pixel size")
+        raise ValueError("Full-image boxes require the original supervised camera and its pixel size")
     # Match OpenPI's ResizeImages(224, 224): PIL resize followed by centered padding.
     model_size = 224
     ratio = max(width / model_size, height / model_size)
@@ -93,7 +97,7 @@ def load_bbox_targets(dataset, annotations):
     version = labels.get("version")
     if version not in BOX_OBJECTS:
         raise ValueError(f"Unsupported bbox schema: {version}")
-    camera = LEFT_CROP_CAMERA if version == 4 else CAMERA
+    camera = LEFT_CROP_CAMERA if version == 4 else HEAD_CAMERA if version == 5 else CAMERA
     objects = BOX_OBJECTS[version]
     crop_policy = metadata.get("visual_preprocessing", {})
     crop = crop_policy.get("camera_crops", {}).get(camera)

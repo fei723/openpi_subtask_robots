@@ -65,3 +65,17 @@ schema1/2/3的既有行为保持可读取。坐标辅助损失仍与动作上下
 
 新实验从原始发布`pi05_base`开始，fresh optimizer/schedule/update计数，
 4卡H20、每卡16/global64，10个实际epoch，每0.2实际epoch保存，首个更新额外验证完整归档。
+
+## Openbag：三路全图＋头部袋口BBox
+
+openbag为独立任务，使用头部、左腕、右腕三路完整RGB。数据保持原始导出数值，
+仅通过逐字段源时钟掩码排除无效观测/目标；全部源episode保留。
+训练器读取schema5、camera=head_color、对象bag_top_opening。
+原始JSON的分片帧号先映射为episode内帧号，inclusive右下角转换为exclusive（x2+1,y2+1），
+再应用与图像一致的224居中补边和PaliGemma坐标量化。
+来源是给定检测/追踪伪标注；保留原始review标记，不额外筛置信度，也不为null追踪分数补值。
+
+此全图模型使用通用`infer.py:load_policy`，输入三路物理相机；
+右腕crop专用的`serve_washcrop.py`协议不用于openbag。
+训练从原始pi05_base开始，fresh optimizer/schedule，4 H20/global64，
+10实际epoch，每0.2epoch保存，另检查首个更新的完整checkpoint归档。
