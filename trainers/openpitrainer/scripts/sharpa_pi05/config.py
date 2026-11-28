@@ -67,6 +67,9 @@ def build(settings, resume=False, checkpoint=None):
         gradient_checkpointing=True,
         bbox_loss_weight=settings.get("bbox_loss_weight", 0.0),
         bbox_query_token_ids=tuple(tuple(query) for query in settings.get("bbox_query_token_ids", LEGACY_QUERY_IDS)),
+        bbox_query_coord_counts=tuple(settings.get("bbox_query_coord_counts", ())),
+        affordance_loss_weight=settings.get("affordance_loss_weight", 0.0),
+        bbox_camera=settings.get("bbox_camera", "right_wrist_color"),
     )
     identifier = "sharpa58_q01q99"
     if checkpoint:

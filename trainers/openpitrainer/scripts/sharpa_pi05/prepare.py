@@ -29,7 +29,7 @@ def vectors(table, key, width):
     return array
 
 
-def prepare(sources, output, *, selections=None, quality=None, collection=None):
+def prepare(sources, output, *, selections=None, quality=None, collection=None, prompt_overrides=None):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -113,6 +113,11 @@ def prepare(sources, output, *, selections=None, quality=None, collection=None):
                 raise ValueError("Frame ordering mismatch")
             if int(row["episode_index"]) not in selected:
                 continue
+            override = (prompt_overrides or {}).get(str(root), {}).get(str(row["episode_index"]))
+            if override is not None:
+                if override not in tasks:
+                    tasks.append(override)
+                tid[a:b] = tasks.index(override)
             videos = {}
             for camera in CAMERAS:
                 key = "observation.images." + camera
@@ -205,6 +210,7 @@ def prepare(sources, output, *, selections=None, quality=None, collection=None):
         "normalization": "q01q99",
         "sources": [str(Path(s).resolve()) for s in sources],
         "collection": collection,
+        "prompt_overrides": prompt_overrides or {},
         "anchors": len(anchors),
         "invalid_observation_frames": int((~arrays["obs_valid"]).sum()),
         "invalid_action_frames": int((~arrays["action_valid"]).sum()),

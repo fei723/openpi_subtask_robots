@@ -61,11 +61,19 @@ def run(settings, resume):
     if not math.isfinite(weight) or weight < 0 or (weight > 0 and not annotations):
         raise ValueError("BBox weight must be finite and non-negative; positive weight requires annotations")
     settings["bbox_loss_weight"] = weight
+    point_weight = settings.get("affordance_loss_weight", 0.0)
+    if not math.isfinite(point_weight) or point_weight < 0 or (point_weight and not annotations):
+        raise ValueError("Affordance weight must be finite and non-negative and requires annotations")
+    settings["affordance_loss_weight"] = point_weight
     bbox_targets = bbox_summary = None
-    if weight:
+    if weight or point_weight:
         bbox_targets, bbox_summary = load_bbox_targets(settings["dataset"], annotations)
         settings["bbox_annotation_sha256"] = bbox_summary["sha256"]
         settings["bbox_query_token_ids"] = encode_bbox_queries(bbox_summary["version"])
+        settings["bbox_query_coord_counts"] = bbox_summary["query_coord_counts"]
+        settings["bbox_camera"] = bbox_summary["camera"]
+        if point_weight and 2 not in settings["bbox_query_coord_counts"]:
+            raise ValueError("Affordance supervision requires point annotations")
         print("BBOX_LABELS " + json.dumps(bbox_summary), flush=True)
     settings.setdefault("checkpoint_interval_epochs", DEFAULT_CHECKPOINT_INTERVAL_EPOCHS)
     plan = training_plan(settings["dataset"], settings["batch_size"], settings.get("epochs", 10),
@@ -107,14 +115,17 @@ def run(settings, resume):
             saved = config.checkpoint_dir / "training_manifest.json"
         if saved.exists():
             previous = json.loads(saved.read_text())["settings"]
-            for field, default in (("bbox_loss_weight", 0.0), ("bbox_annotation_sha256", None)):
+            for field, default in (("bbox_loss_weight", 0.0), ("affordance_loss_weight", 0.0), ("bbox_annotation_sha256", None)):
                 if previous.get(field, default) != settings.get(field, default):
                     raise ValueError(f"Resume requires the original bbox training settings: {field}")
-            if weight:
+            if weight or point_weight:
                 previous_queries = previous.get("bbox_query_token_ids", LEGACY_QUERY_IDS)
                 if tuple(tuple(query) for query in previous_queries) != settings["bbox_query_token_ids"]:
                     raise ValueError("Resume requires the original bbox queries")
-        elif weight:
+                counts = previous.get("bbox_query_coord_counts", [4] * len(previous_queries))
+                if list(counts) != list(settings["bbox_query_coord_counts"]):
+                    raise ValueError("Resume requires the original geometry coordinate counts")
+        elif weight or point_weight:
             raise FileNotFoundError("BBox resume requires the checkpoint's training manifest")
     manifest = {
         "version": 1,
@@ -135,7 +146,8 @@ def run(settings, resume):
         "dataset": dataset_contract(settings["dataset"]),
     }
     if bbox_summary is not None:
-        manifest["bbox"] = {**bbox_summary, "weight": weight, "loss": "mean_coordinate_token_ce"}
+        manifest["bbox"] = {**bbox_summary, "weight": weight, "affordance_weight": point_weight,
+                            "loss": "separately normalized box and point coordinate token CE"}
     (config.checkpoint_dir / "training_manifest.json").write_text(json.dumps(manifest, indent=2))
     loader = data_loader.create_data_loader(config, sharding=data_shard, shuffle=True)
     actual_steps = len(loader._data_loader.torch_loader)
@@ -275,8 +287,9 @@ if __name__ == "__main__":
     p.add_argument("--dataset", required=True)
     p.add_argument("--pretrained", required=True)
     p.add_argument("--output", required=True)
-    p.add_argument("--bbox-annotations", help="Right-wrist box annotation JSON")
+    p.add_argument("--bbox-annotations", help="Camera-specific box and optional 2D point annotation JSON")
     p.add_argument("--bbox-loss-weight", type=float, help="Defaults to 0.1 with annotations, otherwise 0")
+    p.add_argument("--affordance-loss-weight", type=float, default=0.0)
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--resume-completed-epochs", type=float, default=0)

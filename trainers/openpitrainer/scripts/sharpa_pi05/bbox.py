@@ -31,11 +31,31 @@ LEFT_CROP_QUERIES = (
 HEAD_CAMERA = "head_color"
 OPENBAG_OBJECTS = ("bag_top_opening",)
 OPENBAG_QUERIES = ("Locate the opening of the transparent bag in the head camera image.",)
-BOX_OBJECTS = {1: LEGACY_OBJECTS, 2: OBJECTS, 3: TASK4_OBJECTS, 4: OBJECTS, 5: OPENBAG_OBJECTS}
-BOX_QUERIES = {1: ("nozzle", "opening"), 2: OBJECT_QUERIES, 3: TASK4_QUERIES, 4: LEFT_CROP_QUERIES, 5: OPENBAG_QUERIES}
+V3_BOX_OBJECTS = ("bottle_id_0", "bottle_id_1", "bottle_id_2", "selected_bottle", "rack_bottom_left_slot")
+V3_POINT_OBJECTS = tuple(name + "_point" for name in V3_BOX_OBJECTS)
+V3_SUBJECTS = (
+    "test tube ID 0, numbered initially by rows from top to bottom and left to right",
+    "test tube ID 1, numbered initially by rows from top to bottom and left to right",
+    "test tube ID 2, numbered initially by rows from top to bottom and left to right",
+    "the test tube selected by the instruction, including while held",
+    "the bottom-left circular placement slot of the clear plastic rack",
+)
+V3_QUERIES = tuple(f"In the head image, locate {name}." for name in V3_SUBJECTS)
+V3_QUERIES += tuple(
+    f"In the head image, locate the {'placement' if i == 4 else 'grasp'} point of {name}."
+    for i, name in enumerate(V3_SUBJECTS)
+)
+BOX_OBJECTS = {1: LEGACY_OBJECTS, 2: OBJECTS, 3: TASK4_OBJECTS, 4: OBJECTS, 5: OPENBAG_OBJECTS,
+               6: V3_BOX_OBJECTS + V3_POINT_OBJECTS}
+BOX_QUERIES = {1: ("nozzle", "opening"), 2: OBJECT_QUERIES, 3: TASK4_QUERIES,
+               4: LEFT_CROP_QUERIES, 5: OPENBAG_QUERIES, 6: V3_QUERIES}
 LOC_START = 256000
 LOC_BINS = 1024
 COORDS = 4
+
+
+def query_coord_counts(version):
+    return (4,) * 5 + (2,) * 5 if version == 6 else (COORDS,) * len(BOX_OBJECTS[version])
 
 
 def encode_bbox_queries(version):
@@ -66,14 +86,14 @@ def _box_geometry(labels, metadata, source, crop):
                 or CAMERA in policy.get("camera_crops", {})):
             raise ValueError("Task 3 left-crop boxes require a left crop from the full right-wrist camera")
         return np.ones(4), np.zeros(4), np.asarray([width, height] * 2)
-    if labels["version"] not in (3, 5):
+    if labels["version"] not in (3, 5, 6):
         if (not crop or crop["xywh"][2:] != [width, height] or width != height
                 or labels["coordinate_space"] != "crop_xyxy_pixels"):
             raise ValueError("Task 3 bbox labels require the matching square right-wrist crop")
         return np.ones(4), np.zeros(4), np.asarray([width, height] * 2)
 
     info = json.loads((Path(source) / "meta/info.json").read_text())
-    camera = HEAD_CAMERA if labels["version"] == 5 else CAMERA
+    camera = HEAD_CAMERA if labels["version"] in (5, 6) else CAMERA
     actual_height, actual_width, _ = info["features"][f"observation.images.{camera}"]["shape"]
     policy = metadata.get("visual_preprocessing", {})
     if (crop or policy.get("camera_sources", {}).get(camera, camera) != camera
@@ -97,8 +117,9 @@ def load_bbox_targets(dataset, annotations):
     version = labels.get("version")
     if version not in BOX_OBJECTS:
         raise ValueError(f"Unsupported bbox schema: {version}")
-    camera = LEFT_CROP_CAMERA if version == 4 else HEAD_CAMERA if version == 5 else CAMERA
+    camera = LEFT_CROP_CAMERA if version == 4 else HEAD_CAMERA if version in (5, 6) else CAMERA
     objects = BOX_OBJECTS[version]
+    coord_counts = query_coord_counts(version)
     crop_policy = metadata.get("visual_preprocessing", {})
     crop = crop_policy.get("camera_crops", {}).get(camera)
     sources = metadata["sources"]
@@ -133,12 +154,15 @@ def load_bbox_targets(dataset, annotations):
             if row.get(name) is None:
                 continue
             box = np.asarray(row[name], dtype=np.float64)
-            if (box.shape != (COORDS,) or not np.isfinite(box).all()
-                    or np.any(box < 0) or np.any(box > size) or np.any(box[2:] <= box[:2])):
-                raise ValueError(f"Invalid {name} xyxy at episode {episode_id}, frame {frame_id}")
+            n = coord_counts[slot]
+            if (box.shape != (n,) or not np.isfinite(box).all()
+                    or np.any(box < 0) or np.any(box > size[:n])
+                    or (n == 4 and np.any(box[2:] <= box[:2]))):
+                raise ValueError(f"Invalid {name} geometry at episode {episode_id}, frame {frame_id}")
             # PaliGemma serializes boxes as ymin, xmin, ymax, xmax.
-            quantized = np.clip(np.floor((box * scale + offset) / model_size * LOC_BINS), 0, LOC_BINS - 1)
-            targets[index, slot] = quantized[[1, 0, 3, 2]]
+            # Points use v,u and exactly two supervised tokens; the rest stay masked.
+            quantized = np.clip(np.floor((box * scale[:n] + offset[:n]) / model_size[:n] * LOC_BINS), 0, LOC_BINS - 1)
+            targets[index, slot, :n] = quantized[[1, 0, 3, 2] if n == 4 else [1, 0]]
 
     anchors = np.load(dataset / "anchors.npy", mmap_mode="r")
     valid = targets[anchors, :, 0] >= 0
@@ -152,6 +176,7 @@ def load_bbox_targets(dataset, annotations):
         "camera": camera,
         "objects": list(objects),
         "queries": list(BOX_QUERIES[version]),
+        "query_coord_counts": list(coord_counts),
         "image_size": labels["image_size"],
         "train_anchors": len(anchors),
         "labeled_anchors": count,

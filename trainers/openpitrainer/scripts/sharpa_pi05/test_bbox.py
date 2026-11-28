@@ -52,6 +52,76 @@ def test_coordinate_ce_ignores_unlabeled_slots():
     assert bbox_metrics(logits, jnp.full_like(targets, -1))["bbox_ce"] == 0
 
 
+def test_box_and_point_losses_have_separate_denominators_and_padding_gradients():
+    targets = jnp.array([[[4, 8, 16, 32], [10, 20, -1, -1]]])
+    logits = jnp.zeros((1, 2, 4, LOC_BINS))
+    metrics = bbox_metrics(logits, targets, (4, 2))
+    np.testing.assert_allclose(metrics["bbox_ce"], np.log(LOC_BINS))
+    np.testing.assert_allclose(metrics["affordance_ce"], np.log(LOC_BINS))
+    assert metrics["bbox_boxes"] == metrics["affordance_points"] == 1
+    grads = jax.grad(lambda x: bbox_metrics(x, targets, (4, 2))["affordance_ce"])(logits)
+    np.testing.assert_array_equal(grads[0, 0], 0)
+    np.testing.assert_array_equal(grads[0, 1, 2:], 0)
+    assert np.any(grads[0, 1, :2])
+
+
+def test_variable_query_history_and_prediction_positions():
+    from types import SimpleNamespace
+    from model import SharpaPi0
+    from bbox import LOC_START
+
+    fake = SimpleNamespace(
+        bbox_query_token_ids=((11, 12), (21,)), bbox_query_coord_counts=(4, 2),
+        bbox_block_lengths=(5, 2),
+        PaliGemma=SimpleNamespace(llm=lambda tokens, method: tokens),
+    )
+    targets = jnp.array([[[1, 2, 3, 4], [5, 6, -1, -1]]])
+    embedded = SharpaPi0._bbox_embeddings(fake, targets)
+    np.testing.assert_array_equal(embedded, [[11, 12, LOC_START+1, LOC_START+2, LOC_START+3, 21, LOC_START+5]])
+    fake.PaliGemma.llm = lambda tokens, method: jnp.ones((*tokens.shape, 1))
+    logits = SharpaPi0._bbox_logits(fake, jnp.arange(7).reshape(1, 7, 1).astype(float))
+    np.testing.assert_array_equal(logits[0, :, :, 0], [[1, 2, 3, 4], [5, 6, 6, 6]])
+
+
+def test_supervised_head_keeps_geometry_during_train_augmentation(monkeypatch):
+    import augmax
+    from openpi.models import model as base
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Head geometry changed without transforming labels")
+    monkeypatch.setattr(augmax, "RandomCrop", forbidden)
+    monkeypatch.setattr(augmax, "Rotate", forbidden)
+    observation = base.Observation(images={"base_0_rgb": jnp.zeros((1, 224, 224, 3))},
+                                   image_masks={"base_0_rgb": jnp.ones(1, bool)},
+                                   state=jnp.zeros((1, 58)))
+    result = base.preprocess_observation(jax.random.key(0), observation, train=True,
+        image_keys=("base_0_rgb",), spatial_augmentation_excluded=("base_0_rgb",))
+    assert result.images["base_0_rgb"].shape == (1, 224, 224, 3)
+
+
+def test_v3_head_boxes_and_actual_two_coordinate_points(tmp_path):
+    from bbox import V3_BOX_OBJECTS, V3_POINT_OBJECTS
+    source = tmp_path / "v3-task4"
+    (source / "meta").mkdir(parents=True)
+    (source / "meta/info.json").write_text(json.dumps({
+        "features": {f"observation.images.{HEAD_CAMERA}": {"shape": [720, 1280, 3]}}}))
+    (tmp_path / "metadata.json").write_text(json.dumps({
+        "sources": [str(source)], "frames": 2,
+        "episodes": [{"source_episode": 9, "start": 0, "end": 2}]}))
+    np.save(tmp_path / "anchors.npy", [0, 1])
+    annotation = tmp_path / "bbox.json"
+    annotation.write_text(json.dumps({
+        "version": 6, "dataset_id": source.name, "camera": HEAD_CAMERA,
+        "image_size": [1280, 720], "coordinate_space": "full_image_xyxy_pixels",
+        "annotations": [{"episode_index": 9, "frame_index": 1,
+            "selected_bottle": [0, 0, 1280, 720], "selected_bottle_point": [640, 360]}]}))
+    targets, report = load_bbox_targets(tmp_path, annotation)
+    np.testing.assert_array_equal(targets[1, 3], [224, 0, 800, 1023])
+    np.testing.assert_array_equal(targets[1, 8], [512, 512, -1, -1])
+    assert report["objects"] == list(V3_BOX_OBJECTS + V3_POINT_OBJECTS)
+    assert report["query_coord_counts"] == [4]*5 + [2]*5
+
+
 def test_task4_targets_use_three_objects_and_letterboxed_pixel_coordinates(tmp_path):
     source = tmp_path / "task4-demo"
     (source / "meta").mkdir(parents=True)

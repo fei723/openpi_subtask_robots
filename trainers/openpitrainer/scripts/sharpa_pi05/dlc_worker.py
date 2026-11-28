@@ -69,6 +69,8 @@ def main(plan_path):
             command += ["--bbox-annotations", str(annotations)]
         if "bbox_loss_weight" in plan:
             command += ["--bbox-loss-weight", str(plan["bbox_loss_weight"])]
+        if "affordance_loss_weight" in plan:
+            command += ["--affordance-loss-weight", str(plan["affordance_loss_weight"])]
         if plan.get("checkpoint_min_free_gib"):
             command += ["--checkpoint-min-free-gib", str(plan["checkpoint_min_free_gib"])]
         if "checkpoint_ram_wait_seconds" in plan:
@@ -104,7 +106,8 @@ def main(plan_path):
                                        training_progress={"completed_updates": row["step"],
                                            "effective_epochs": row["epoch"], "total_updates": row["total"],
                                            "loss_last": row["loss"], **{
-                                               key: row[key] for key in ("loss_action", "bbox_ce", "bbox_token_accuracy", "bbox_boxes")
+                                               key: row[key] for key in ("loss_action", "bbox_ce", "bbox_token_accuracy", "bbox_boxes",
+                                                                        "affordance_ce", "affordance_token_accuracy", "affordance_points")
                                                if key in row
                                            }})
                     elif line.startswith("CHECKPOINT_ARCHIVED ") and stage == "formal":
