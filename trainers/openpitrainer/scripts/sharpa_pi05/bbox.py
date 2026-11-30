@@ -45,10 +45,15 @@ V3_QUERIES += tuple(
     f"In the head image, locate the {'placement' if i == 4 else 'grasp'} point of {name}."
     for i, name in enumerate(V3_SUBJECTS)
 )
+V3_SEMANTIC_BOX_OBJECTS = ("selected_bottle", "rack_bottom_left_slot")
+V3_SEMANTIC_BOX_QUERIES = (
+    "In the head image, locate the test tube selected by the instruction, including while held.",
+    "In the head image, locate the bottom-left circular placement slot of the clear plastic rack.",
+)
 BOX_OBJECTS = {1: LEGACY_OBJECTS, 2: OBJECTS, 3: TASK4_OBJECTS, 4: OBJECTS, 5: OPENBAG_OBJECTS,
-               6: V3_BOX_OBJECTS + V3_POINT_OBJECTS}
+               6: V3_BOX_OBJECTS + V3_POINT_OBJECTS, 7: V3_SEMANTIC_BOX_OBJECTS}
 BOX_QUERIES = {1: ("nozzle", "opening"), 2: OBJECT_QUERIES, 3: TASK4_QUERIES,
-               4: LEFT_CROP_QUERIES, 5: OPENBAG_QUERIES, 6: V3_QUERIES}
+               4: LEFT_CROP_QUERIES, 5: OPENBAG_QUERIES, 6: V3_QUERIES, 7: V3_SEMANTIC_BOX_QUERIES}
 LOC_START = 256000
 LOC_BINS = 1024
 COORDS = 4
@@ -86,14 +91,14 @@ def _box_geometry(labels, metadata, source, crop):
                 or CAMERA in policy.get("camera_crops", {})):
             raise ValueError("Task 3 left-crop boxes require a left crop from the full right-wrist camera")
         return np.ones(4), np.zeros(4), np.asarray([width, height] * 2)
-    if labels["version"] not in (3, 5, 6):
+    if labels["version"] not in (3, 5, 6, 7):
         if (not crop or crop["xywh"][2:] != [width, height] or width != height
                 or labels["coordinate_space"] != "crop_xyxy_pixels"):
             raise ValueError("Task 3 bbox labels require the matching square right-wrist crop")
         return np.ones(4), np.zeros(4), np.asarray([width, height] * 2)
 
     info = json.loads((Path(source) / "meta/info.json").read_text())
-    camera = HEAD_CAMERA if labels["version"] in (5, 6) else CAMERA
+    camera = HEAD_CAMERA if labels["version"] in (5, 6, 7) else CAMERA
     actual_height, actual_width, _ = info["features"][f"observation.images.{camera}"]["shape"]
     policy = metadata.get("visual_preprocessing", {})
     if (crop or policy.get("camera_sources", {}).get(camera, camera) != camera
@@ -117,7 +122,7 @@ def load_bbox_targets(dataset, annotations):
     version = labels.get("version")
     if version not in BOX_OBJECTS:
         raise ValueError(f"Unsupported bbox schema: {version}")
-    camera = LEFT_CROP_CAMERA if version == 4 else HEAD_CAMERA if version in (5, 6) else CAMERA
+    camera = LEFT_CROP_CAMERA if version == 4 else HEAD_CAMERA if version in (5, 6, 7) else CAMERA
     objects = BOX_OBJECTS[version]
     coord_counts = query_coord_counts(version)
     crop_policy = metadata.get("visual_preprocessing", {})

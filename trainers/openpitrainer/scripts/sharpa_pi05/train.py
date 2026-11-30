@@ -65,6 +65,7 @@ def run(settings, resume):
     if not math.isfinite(point_weight) or point_weight < 0 or (point_weight and not annotations):
         raise ValueError("Affordance weight must be finite and non-negative and requires annotations")
     settings["affordance_loss_weight"] = point_weight
+    settings.setdefault("bbox_spatial_augmentation", True)
     bbox_targets = bbox_summary = None
     if weight or point_weight:
         bbox_targets, bbox_summary = load_bbox_targets(settings["dataset"], annotations)
@@ -115,7 +116,12 @@ def run(settings, resume):
             saved = config.checkpoint_dir / "training_manifest.json"
         if saved.exists():
             previous = json.loads(saved.read_text())["settings"]
-            for field, default in (("bbox_loss_weight", 0.0), ("affordance_loss_weight", 0.0), ("bbox_annotation_sha256", None)):
+            for field, default in (
+                ("bbox_loss_weight", 0.0),
+                ("affordance_loss_weight", 0.0),
+                ("bbox_annotation_sha256", None),
+                ("bbox_spatial_augmentation", False),
+            ):
                 if previous.get(field, default) != settings.get(field, default):
                     raise ValueError(f"Resume requires the original bbox training settings: {field}")
             if weight or point_weight:
@@ -147,6 +153,7 @@ def run(settings, resume):
     }
     if bbox_summary is not None:
         manifest["bbox"] = {**bbox_summary, "weight": weight, "affordance_weight": point_weight,
+                            "spatial_augmentation": bool(settings.get("bbox_spatial_augmentation", False)),
                             "loss": "separately normalized box and point coordinate token CE"}
     (config.checkpoint_dir / "training_manifest.json").write_text(json.dumps(manifest, indent=2))
     loader = data_loader.create_data_loader(config, sharding=data_shard, shuffle=True)
@@ -290,6 +297,8 @@ if __name__ == "__main__":
     p.add_argument("--bbox-annotations", help="Camera-specific box and optional 2D point annotation JSON")
     p.add_argument("--bbox-loss-weight", type=float, help="Defaults to 0.1 with annotations, otherwise 0")
     p.add_argument("--affordance-loss-weight", type=float, default=0.0)
+    p.add_argument("--bbox-spatial-augmentation", action=argparse.BooleanOptionalAction, default=True,
+                   help="Jointly apply RandomCrop/Resize/Rotate(+-5deg) to head image and BBox/point labels")
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--resume-completed-epochs", type=float, default=0)

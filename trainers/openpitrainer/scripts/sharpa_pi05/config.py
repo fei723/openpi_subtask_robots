@@ -70,6 +70,7 @@ def build(settings, resume=False, checkpoint=None):
         bbox_query_coord_counts=tuple(settings.get("bbox_query_coord_counts", ())),
         affordance_loss_weight=settings.get("affordance_loss_weight", 0.0),
         bbox_camera=settings.get("bbox_camera", "right_wrist_color"),
+        bbox_spatial_augmentation=settings.get("bbox_spatial_augmentation", False),
     )
     identifier = "sharpa58_q01q99"
     if checkpoint:
@@ -77,7 +78,8 @@ def build(settings, resume=False, checkpoint=None):
         manifest = json.loads((Path(checkpoint) / "training_manifest.json").read_text())
         visual_policy = manifest.get("dataset", {}).get("visual_preprocessing", {})
     else:
-        metadata = json.loads((Path(settings["dataset"]) / "metadata.json").read_text())
+        meta_path = Path(settings["dataset"]) / "metadata.json"
+        metadata = json.loads(meta_path.read_text()) if meta_path.exists() else {}
         visual_policy = metadata.get("visual_preprocessing", {})
         source = Path(settings["dataset"]) / "stats.json"
         raw = json.loads(source.read_text())

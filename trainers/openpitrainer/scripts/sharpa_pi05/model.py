@@ -2,6 +2,7 @@
 
 import dataclasses
 
+import augmax
 import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
@@ -12,6 +13,76 @@ from openpi.models import pi0, pi0_config
 from openpi.training import weight_loaders
 
 from bbox import COORDS, LEGACY_QUERY_IDS, LOC_BINS, LOC_START
+
+
+def augment_image_and_bbox(rng, images, targets, coord_counts):
+    """Apply OpenPI head-camera crop/resize/rotate jointly to images and bbox/point bins."""
+    height, width = images.shape[1], images.shape[2]
+    geom = augmax.Chain(
+        augmax.RandomCrop(int(width * 0.95), int(height * 0.95)),
+        augmax.Resize(width, height),
+        augmax.Rotate((-5, 5)),
+        input_types=(augmax.InputType.IMAGE, augmax.InputType.KEYPOINTS),
+    )
+    is_point = jnp.asarray(coord_counts) == 2
+    sizes = jnp.asarray([height, width, height, width], dtype=jnp.float32)
+    coords_aug = (jnp.maximum(targets, 0).astype(jnp.float32) + 0.5) / LOC_BINS * sizes - 0.5
+    y1, x1, y2, x2 = coords_aug[..., 0], coords_aug[..., 1], coords_aug[..., 2], coords_aug[..., 3]
+    y2 = jnp.where(is_point[None, :], y1, y2)
+    x2 = jnp.where(is_point[None, :], x1, x2)
+    corners = jnp.stack(
+        [
+            jnp.stack([y1, x1], axis=-1),
+            jnp.stack([y1, x2], axis=-1),
+            jnp.stack([y2, x1], axis=-1),
+            jnp.stack([y2, x2], axis=-1),
+        ],
+        axis=-2,
+    )
+    batch, slots = targets.shape[:2]
+    corners_flat = corners.reshape(batch, slots * 4, 2)
+
+    img01 = images.astype(jnp.float32) / 2.0 + 0.5
+    sub_rngs = jax.random.split(rng, batch)
+
+    def _apply_one(r, img, pts):
+        return geom(r, (img, pts))
+
+    aug_img01, aug_pts = jax.vmap(_apply_one)(sub_rngs, img01, corners_flat)
+    aug_images = jnp.clip(aug_img01, 0.0, 1.0) * 2.0 - 1.0
+    aug_images = aug_images.astype(images.dtype)
+
+    pts_edge = aug_pts.reshape(batch, slots, 4, 2) + 0.5
+    raw_y1 = jnp.min(pts_edge[..., 0], axis=-1)
+    raw_x1 = jnp.min(pts_edge[..., 1], axis=-1)
+    raw_y2 = jnp.max(pts_edge[..., 0], axis=-1)
+    raw_x2 = jnp.max(pts_edge[..., 1], axis=-1)
+    raw_area = jnp.maximum(raw_y2 - raw_y1, 0.0) * jnp.maximum(raw_x2 - raw_x1, 0.0)
+    cy1, cy2 = jnp.clip(raw_y1, 0.0, float(height)), jnp.clip(raw_y2, 0.0, float(height))
+    cx1, cx2 = jnp.clip(raw_x1, 0.0, float(width)), jnp.clip(raw_x2, 0.0, float(width))
+    clip_area = jnp.maximum(cy2 - cy1, 0.0) * jnp.maximum(cx2 - cx1, 0.0)
+    orig_valid = targets[..., 0] >= 0
+    valid_box = (
+        orig_valid
+        & ((cy2 - cy1) >= 2.0)
+        & ((cx2 - cx1) >= 2.0)
+        & (clip_area >= 0.25 * jnp.maximum(raw_area, 1e-6))
+    )
+    box_norm = jnp.stack([cy1 / height, cx1 / width, cy2 / height, cx2 / width], axis=-1)
+    box_bins = jnp.clip(jnp.floor(box_norm * LOC_BINS), 0, LOC_BINS - 1).astype(jnp.int32)
+    box_bins = jnp.where(valid_box[..., None], box_bins, -1)
+
+    py, px = pts_edge[..., 0, 0], pts_edge[..., 0, 1]
+    valid_pt = orig_valid & (py >= 0.0) & (py < height) & (px >= 0.0) & (px < width)
+    pt_y = jnp.clip(jnp.floor(py / height * LOC_BINS), 0, LOC_BINS - 1).astype(jnp.int32)
+    pt_x = jnp.clip(jnp.floor(px / width * LOC_BINS), 0, LOC_BINS - 1).astype(jnp.int32)
+    minus_one = jnp.full_like(pt_y, -1)
+    pt_bins = jnp.stack(
+        [jnp.where(valid_pt, pt_y, -1), jnp.where(valid_pt, pt_x, -1), minus_one, minus_one],
+        axis=-1,
+    )
+    new_targets = jnp.where(is_point[None, :, None], pt_bins, box_bins)
+    return aug_images, new_targets
 
 
 @struct.dataclass
@@ -68,6 +139,7 @@ class SharpaPi0(pi0.Pi0):
         super().__init__(config, **kwargs)
         self.bbox_loss_weight = config.bbox_loss_weight
         self.affordance_loss_weight = config.affordance_loss_weight
+        self.bbox_spatial_augmentation = config.bbox_spatial_augmentation
         cameras = {"head_color": "base_0_rgb", "left_wrist_color": "left_wrist_0_rgb",
                    "right_wrist_color": "right_wrist_0_rgb"}
         self.bbox_image_key = cameras[config.bbox_camera]
@@ -125,11 +197,22 @@ class SharpaPi0(pi0.Pi0):
         expected_boxes = (len(actions), len(self.bbox_query_token_ids), COORDS)
         if auxiliary and (targets is None or targets.shape != expected_boxes):
             raise ValueError(f"BBox supervision requires {expected_boxes} coordinate bins")
-        prep_rng, noise_rng, time_rng, delay_rng = jax.random.split(rng, 4)
+        prep_rng, geom_rng, noise_rng, time_rng, delay_rng = jax.random.split(rng, 5)
         observation = base.preprocess_observation(
             prep_rng, observation, train=train,
             spatial_augmentation_excluded=(self.bbox_image_key,) if auxiliary else (),
         )
+        if train and auxiliary and self.bbox_spatial_augmentation and "wrist" not in self.bbox_image_key:
+            aug_img, targets = augment_image_and_bbox(
+                geom_rng,
+                observation.images[self.bbox_image_key],
+                targets,
+                self.bbox_query_coord_counts,
+            )
+            observation = dataclasses.replace(
+                observation,
+                images={**observation.images, self.bbox_image_key: aug_img},
+            )
         shape = actions.shape[:-2]
         noise = jax.random.normal(noise_rng, actions.shape)
         time = jax.random.beta(time_rng, 1.5, 1, shape) * 0.999 + 0.001
@@ -182,6 +265,7 @@ class SharpaConfig(pi0_config.Pi0Config):
     bbox_query_coord_counts: tuple[int, ...] = ()
     affordance_loss_weight: float = 0.0
     bbox_camera: str = "right_wrist_color"
+    bbox_spatial_augmentation: bool = False
 
     def create(self, rng):
         return SharpaPi0(self, rngs=nnx.Rngs(rng))
