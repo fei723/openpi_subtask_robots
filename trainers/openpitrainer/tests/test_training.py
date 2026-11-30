@@ -226,3 +226,54 @@ def test_minmax_normalization_export_and_checkpoint_reload(tmp_path):
         np.testing.assert_allclose(reloaded_norms[k].q99, raw[k]["max"])
     with pytest.raises(ValueError, match="Unsupported normalization"):
         build({**settings, "normalization": "invalid"})
+
+
+def test_dlc_worker_video_staging_and_backend_fallback(tmp_path):
+    from dlc_worker import resolve_video_backend, stage_videos_to_shm
+
+    # Two distinct sources sharing identical chunk-000/file-000.mp4 basenames
+    src_a = tmp_path / "src_a/chunk-000/file-000.mp4"
+    src_b = tmp_path / "src_b/chunk-000/file-000.mp4"
+    disabled = tmp_path / "src_a/chunk-000/left.mp4"
+    for p, payload in ((src_a, b"AAAA1234"), (src_b, b"BBBB567890"), (disabled, b"DISABLED")):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(payload)
+
+    ds = tmp_path / "dataset"
+    ds.mkdir()
+    meta = {
+        "visual_preprocessing": {"camera_masks": {"head_color": True, "left_wrist_color": False, "right_wrist_color": True}},
+        "episodes": [
+            {
+                "fps": 30.0,
+                "videos": {
+                    "head_color": {"path": str(src_a), "offset": 0.0},
+                    "left_wrist_color": {"path": str(disabled), "offset": 0.0},
+                    "right_wrist_color": {"path": str(src_b), "offset": 0.0},
+                },
+            }
+        ],
+    }
+    (ds / "metadata.json").write_text(json.dumps(meta))
+
+    # Insufficient shm reserve must skip cleanly and preserve original paths
+    skipped = stage_videos_to_shm(ds, tmp_path / "shm/videos", reserve_gib=1e9)
+    assert skipped["status"] == "skipped_insufficient_shm"
+    assert json.loads((ds / "metadata.json").read_text())["episodes"][0]["videos"]["head_color"]["path"] == str(src_a)
+
+    # Sufficient headroom stages enabled cameras only, without basename collision
+    staged = stage_videos_to_shm(ds, tmp_path / "shm/videos", reserve_gib=0.0)
+    assert staged["status"] == "staged_to_shm"
+    assert staged["staged_video_files"] == 2
+    updated = json.loads((ds / "metadata.json").read_text())["episodes"][0]["videos"]
+    p_head = Path(updated["head_color"]["path"])
+    p_right = Path(updated["right_wrist_color"]["path"])
+    assert p_head != p_right
+    assert p_head.read_bytes() == b"AAAA1234"
+    assert p_right.read_bytes() == b"BBBB567890"
+    assert updated["left_wrist_color"]["path"] == str(disabled)
+
+    # Backend resolution: explicit pass-through, and auto fallback to pyav on unreadable dummy MP4
+    assert resolve_video_backend("pyav", ds) == ("pyav", None)
+    backend, reason = resolve_video_backend("auto", ds)
+    assert backend == "pyav" and reason is not None
