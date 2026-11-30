@@ -49,6 +49,7 @@ class Pi05SharpaPolicy:
         max_guidance_weight: float = 5.0,
         allow_mode_override: bool = False,
         profile: str = "tianji_sharpa_pi05_joint58_v1",
+        checkpoint_id: str | None = None,
     ):
         if rtc_mode not in SUPPORTED_RTC_MODES:
             raise ValueError(f"Unsupported rtc_mode={rtc_mode!r}; expected one of {SUPPORTED_RTC_MODES}")
@@ -87,6 +88,7 @@ class Pi05SharpaPolicy:
         self.metadata = {
             "contract_version": manifest.get("contract_version", PI05_CONTRACT_VERSION),
             "profile": profile,
+            **({"checkpoint_id": checkpoint_id} if checkpoint_id else {}),
             "action_dim": self.action_dim,
             "action_horizon": self.horizon,
             "action_format": "joint_abs",
@@ -167,7 +169,10 @@ class Pi05SharpaPolicy:
 
         inputs = {"images": images, "state": state, "prompt": prompt}
         if "num_steps" in observation:
-            inputs["num_steps"] = int(observation["num_steps"])
+            req_steps = int(observation["num_steps"])
+            if req_steps < 1:
+                raise ValueError(f"num_steps must be >= 1, got {req_steps}")
+            inputs["num_steps"] = req_steps
         if "noise" in observation:
             inputs["noise"] = np.asarray(observation["noise"], dtype=np.float32)
 
@@ -236,25 +241,27 @@ class Pi05SharpaPolicy:
         actions = self.postprocessor.validate_chunk(result["actions"], horizon=self.horizon)
 
         # For Trained RTC, verify the sampler respected the committed prefix within fp32
-        # roundtrip tolerance, then snap to exact committed targets so strict robot checks pass.
+        # roundtrip tolerance, record raw drift for diagnostics/eval, then snap to exact targets.
+        raw_prefix_err = 0.0
         if mode == "trained" and prefix_len > 0:
-            max_err = float(np.max(np.abs(actions[:prefix_len] - committed_prefix)))
-            if max_err > 1e-2:
+            raw_prefix_err = float(np.max(np.abs(actions[:prefix_len] - committed_prefix)))
+            if raw_prefix_err > 1e-2:
                 raise ValueError(
-                    f"Trained RTC sampler drifted from committed prefix by {max_err:.4e} rad"
+                    f"Trained RTC sampler drifted from committed prefix by {raw_prefix_err:.4e} rad"
                 )
             actions[:prefix_len] = committed_prefix
 
         actions, telemetry = self.postprocessor.process_chunk(
             actions,
             anchor_state=state,
-            prefix_length=prefix_len,
+            prefix_length=prefix_len if mode == "trained" else 0,
             apply_blend=False,  # Server is stateless across clients; client owns cross-chunk blending.
         )
         return {
             "actions": actions,
             "rtc_mode": mode,
-            "prefix_length": prefix_len,
+            "prefix_length": prefix_len if mode == "trained" else 0,
+            "raw_prefix_max_abs_err_rad": raw_prefix_err,
             "postprocess_telemetry": telemetry,
             "policy_timing": result.get("policy_timing", {}),
         }
@@ -273,6 +280,8 @@ def create_policy(
 ) -> Pi05SharpaPolicy:
     from infer import load_policy
 
+    if int(num_steps) < 1:
+        raise ValueError(f"num_steps must be >= 1, got {num_steps}")
     checkpoint = Path(checkpoint).resolve()
     manifest = json.loads((checkpoint / "training_manifest.json").read_text())
     need_realtime = (rtc_mode == "guided") or allow_mode_override
@@ -281,6 +290,8 @@ def create_policy(
         install_realtime=need_realtime,
         sample_kwargs={"num_steps": int(num_steps)},
     )
+    run_name = checkpoint.parent.parent.name if checkpoint.parent.name == "checkpoints" else checkpoint.parent.name
+    checkpoint_id = f"{run_name}:{checkpoint.name}"
     return Pi05SharpaPolicy(
         policy,
         manifest,
@@ -290,11 +301,12 @@ def create_policy(
         guidance_schedule=guidance_schedule,
         max_guidance_weight=max_guidance_weight,
         allow_mode_override=allow_mode_override,
+        checkpoint_id=checkpoint_id,
     )
 
 
 def warmup_policy(policy: Pi05SharpaPolicy) -> dict:
-    """Run one zero-input warm-up pass matching the checkpoint's physical camera contract."""
+    """Run zero-input warm-up pass(es) matching the checkpoint's physical camera & RTC contract."""
     images = {
         cam: np.zeros(shape, dtype=np.uint8)
         for cam, shape in policy.warmup_shapes.items()
@@ -304,7 +316,17 @@ def warmup_policy(policy: Pi05SharpaPolicy) -> dict:
         "state": np.zeros(policy.action_dim, dtype=np.float32),
         "prompt": policy.prompt or "warmup",
     }
-    return policy.infer(obs)
+    result = policy.infer(obs)
+    if policy.rtc_mode == "guided" or policy.allow_mode_override:
+        guided_obs = {
+            **obs,
+            "rtc_mode": "guided",
+            "prev_action_chunk": np.zeros((policy.horizon, policy.action_dim), dtype=np.float32),
+            "prefix_attention_start": min(4, policy.horizon - 1),
+            "prefix_attention_horizon": min(12, policy.horizon),
+        }
+        policy.infer(guided_obs)
+    return result
 
 
 def main():

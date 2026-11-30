@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import sys
+import time
 
 import numpy as np
 
 from action_postprocess import (
     ACTION_DIM,
+    ARM_SLICE_INDICES,
     JOINTS,
     Joint58Postprocessor,
     PostprocessConfig,
@@ -33,12 +36,22 @@ class Pi05Joint58Client:
         self.required_keys = [*(name for name, _ in JOINTS), *self.camera_order]
         self.postprocess_config = PostprocessConfig.from_dict(config.get("postprocess"))
         self.postprocessor = Joint58Postprocessor(self.postprocess_config)
+        self.execute_steps = max(1, int(config.get("execute_steps", os.environ.get("PI05_EXECUTE_STEPS", "8"))))
+        self.stale_timeout_s = float(config.get("stale_timeout_s", 2.0))
+        self.max_state_divergence_rad = float(config.get("max_state_divergence_rad", 0.5))
+        self._last_infer_mono: float | None = None
         self.server_metadata: dict = {}
         self.horizon = 50
         self.max_delay = 10
 
     def reset(self) -> None:
         self.postprocessor.reset()
+        self._last_infer_mono = None
+
+    def record_published(self, action: np.ndarray | dict[str, np.ndarray]) -> None:
+        vec = concat_joint58(action) if isinstance(action, dict) else np.asarray(action, dtype=np.float32)
+        self.postprocessor.record_published(vec)
+        self._last_infer_mono = time.monotonic()
 
     def validate_metadata(self, metadata: dict, fps: float) -> None:
         expected_order = [f"{name}:{width}" for name, width in JOINTS]
@@ -98,15 +111,41 @@ class Pi05Joint58Client:
         return observation, state, prefix_len
 
     def infer(self, transport, snapshot: dict, task: str) -> list[dict[str, np.ndarray]]:
-        observation, state, prefix_len = self.build_observation(snapshot, task)
+        observation, state, outgoing_prefix_len = self.build_observation(snapshot, task)
         response = transport.infer(observation)
         raw_actions = self.postprocessor.validate_chunk(response["actions"], horizon=self.horizon)
+        # Only exempt committed rows actually honored by a Trained-RTC server; never exempt
+        # uncommitted predictions returned in 'off' or soft 'guided' modes.
+        resp_mode = response.get("rtc_mode")
+        if resp_mode is not None:
+            effective_prefix_len = (
+                min(outgoing_prefix_len, max(0, int(response.get("prefix_length", 0))))
+                if resp_mode == "trained"
+                else 0
+            )
+        else:
+            effective_prefix_len = min(outgoing_prefix_len, max(0, int(response.get("prefix_length", outgoing_prefix_len))))
+
+        now = time.monotonic()
+        if effective_prefix_len == 0 and self.postprocessor.last_action is not None:
+            stale = self._last_infer_mono is not None and (now - self._last_infer_mono) > self.stale_timeout_s
+            diverged = (
+                float(np.max(np.abs(state[ARM_SLICE_INDICES] - self.postprocessor.last_action[ARM_SLICE_INDICES])))
+                > self.max_state_divergence_rad
+            )
+            if stale or diverged:
+                self.postprocessor.reset()
+
         processed, _ = self.postprocessor.process_chunk(
             raw_actions,
             anchor_state=state,
-            prefix_length=prefix_len,
-            apply_blend=(prefix_len == 0),
+            prefix_length=effective_prefix_len,
+            apply_blend=(effective_prefix_len == 0),
         )
+        if effective_prefix_len == 0:
+            last_idx = min(self.execute_steps, len(processed)) - 1
+            self.postprocessor.record_published(processed[last_idx])
+            self._last_infer_mono = now
         return [split_joint58(row) for row in processed]
 
 
@@ -118,6 +157,11 @@ def main():
     clients.CLIENTS[plugin] = (plugin, "Pi05Joint58Client")
     default_config = Path(__file__).with_name("pi05_rxmotion_3rgb.json")
     argv = list(sys.argv[1:])
+    for i, token in enumerate(argv):
+        if token == "--execute-steps" and i + 1 < len(argv):
+            os.environ["PI05_EXECUTE_STEPS"] = argv[i + 1]
+        elif token.startswith("--execute-steps="):
+            os.environ["PI05_EXECUTE_STEPS"] = token.split("=", 1)[1]
     if "--config" not in argv:
         argv = ["--config", str(default_config), *argv]
     if "--port" not in argv:

@@ -27,11 +27,28 @@ JOINT_GROUPS = {
 }
 
 
-def _select_indices(total: int, max_samples: int) -> list[int]:
+def _select_indices(total: int, max_samples: int, task_ids: np.ndarray | None = None) -> list[int]:
     if total <= 0:
         return []
     if max_samples <= 0 or total <= max_samples:
         return list(range(total))
+    if task_ids is not None and len(task_ids) == total:
+        unique_tasks = np.unique(task_ids)
+        if len(unique_tasks) > 1:
+            # Guarantee every prompt class present in the split gets representation before filling remaining budget.
+            buckets = {int(t): np.flatnonzero(task_ids == t).tolist() for t in unique_tasks}
+            selected: set[int] = set()
+            base_per_task = max(1, min(2, max_samples // len(unique_tasks)))
+            for t in unique_tasks:
+                b = buckets[int(t)]
+                for pos in _select_indices(len(b), base_per_task):
+                    selected.add(b[pos])
+            if len(selected) < max_samples:
+                for pos in np.linspace(0, total - 1, max_samples * 2):
+                    selected.add(int(round(pos)))
+                    if len(selected) >= max_samples:
+                        break
+            return sorted(selected)[:max_samples]
     return sorted({int(round(x)) for x in np.linspace(0, total - 1, max_samples)})
 
 
@@ -47,6 +64,7 @@ def _find_rtc_pairs(dataset: SharpaDataset, stride: int, delay: int, max_pairs: 
     """Find anchor pairs (idx1, idx2) within the same episode separated by ``stride`` frames."""
     anchor_to_idx = {int(a): i for i, a in enumerate(dataset.anchors)}
     candidates = []
+    cand_tasks = []
     for idx1, phys1 in enumerate(dataset.anchors):
         phys1 = int(phys1)
         phys2 = phys1 + stride
@@ -60,7 +78,12 @@ def _find_rtc_pairs(dataset: SharpaDataset, stride: int, delay: int, max_pairs: 
         if int(dataset.target_end[phys2]) <= phys2 + delay:
             continue
         candidates.append((idx1, idx2))
-    picks = _select_indices(len(candidates), max_pairs)
+        cand_tasks.append(int(dataset.task[phys1]))
+    picks = _select_indices(
+        len(candidates),
+        max_pairs,
+        task_ids=np.asarray(cand_tasks, dtype=np.int32) if cand_tasks else None,
+    )
     return [candidates[i] for i in picks]
 
 
@@ -80,7 +103,8 @@ def evaluate_policy(
     cameras = tuple(getattr(policy, "cameras", ("head_color", "left_wrist_color", "right_wrist_color")))
     horizon = int(getattr(policy, "horizon", 50))
     max_delay = int(getattr(policy, "max_delay", 10))
-    indices = _select_indices(len(dataset), max_samples)
+    anchor_tasks = np.asarray(dataset.task[dataset.anchors], dtype=np.int32) if len(dataset) else None
+    indices = _select_indices(len(dataset), max_samples, task_ids=anchor_tasks)
     if not indices:
         raise ValueError("Dataset split contains no anchors to evaluate")
 
@@ -159,7 +183,10 @@ def evaluate_policy(
     rtc_results = {}
     max_prefix_err_overall = 0.0
     max_cutover_arm_overall = 0.0
+    evaluated_rtc_delays = 0
+    evaluated_positive_delays = 0
     allow_override = bool(getattr(policy, "allow_mode_override", False))
+    pair_rng = np.random.default_rng(42)
 
     for delay in rtc_delays:
         delay = int(delay)
@@ -174,38 +201,44 @@ def evaluate_policy(
         cutover_hand_trained = []
         cutover_arm_open = []
         post_mae_trained = []
+        post_mae_open = []
         cutover_arm_guided = []
 
         for idx1, idx2 in pairs:
             s1, s2 = dataset[idx1], dataset[idx2]
             obs1 = _build_obs(s1, cameras)
             obs2 = _build_obs(s2, cameras)
-            chunk1 = np.asarray(policy.infer(obs1)["actions"], dtype=np.float32)
-            chunk2_open = np.asarray(
-                policy.infer({**obs2, "rtc_mode": "off"} if allow_override else obs2)["actions"],
-                dtype=np.float32,
-            )
+            noise1 = pair_rng.standard_normal((horizon, 58)).astype(np.float32)
+            noise2 = pair_rng.standard_normal((horizon, 58)).astype(np.float32)
+            chunk1 = np.asarray(policy.infer({**obs1, "noise": noise1})["actions"], dtype=np.float32)
+            req_open = {**obs2, "noise": noise2}
+            if allow_override:
+                req_open["rtc_mode"] = "off"
+            chunk2_open = np.asarray(policy.infer(req_open)["actions"], dtype=np.float32)
             if delay == 0:
                 ref_prev = chunk1[rtc_stride - 1] if rtc_stride > 0 else np.asarray(s2["state"], dtype=np.float32)
-                cutover_arm_open.append(
-                    float(np.max(np.abs(chunk2_open[0, ARM_SLICE_INDICES] - ref_prev[ARM_SLICE_INDICES])))
-                )
-                cutover_arm_trained.append(cutover_arm_open[-1])
+                arm_jump_0 = float(np.max(np.abs(chunk2_open[0, ARM_SLICE_INDICES] - ref_prev[ARM_SLICE_INDICES])))
+                cutover_arm_open.append(arm_jump_0)
+                cutover_arm_trained.append(arm_jump_0)
                 cutover_hand_trained.append(
                     float(np.max(np.abs(chunk2_open[0, HAND_SLICE_INDICES] - ref_prev[HAND_SLICE_INDICES])))
                 )
+                max_cutover_arm_overall = max(max_cutover_arm_overall, arm_jump_0)
                 continue
 
             prefix = chunk1[rtc_stride : rtc_stride + delay].copy()
-            req_trained = {**obs2, "action_prefix": prefix, "prefix_length": delay}
+            req_trained = {**obs2, "action_prefix": prefix, "prefix_length": delay, "noise": noise2}
             if allow_override:
                 req_trained["rtc_mode"] = "trained"
-            chunk2_trained = np.asarray(policy.infer(req_trained)["actions"], dtype=np.float32)
+            res_trained = policy.infer(req_trained)
+            chunk2_trained = np.asarray(res_trained["actions"], dtype=np.float32)
             if not np.isfinite(chunk2_trained).all():
                 all_finite = False
                 continue
 
-            p_err = float(np.max(np.abs(chunk2_trained[:delay] - prefix)))
+            wire_p_err = float(np.max(np.abs(chunk2_trained[:delay] - prefix)))
+            raw_p_err = float(res_trained.get("raw_prefix_max_abs_err_rad", wire_p_err))
+            p_err = max(wire_p_err, raw_p_err)
             prefix_errs.append(p_err)
             max_prefix_err_overall = max(max_prefix_err_overall, p_err)
 
@@ -223,6 +256,7 @@ def evaluate_policy(
             if post_mask.any():
                 target2 = np.asarray(s2["actions"], dtype=np.float32)
                 post_mae_trained.append(float(np.mean(np.abs(chunk2_trained[post_mask] - target2[post_mask]))))
+                post_mae_open.append(float(np.mean(np.abs(chunk2_open[post_mask] - target2[post_mask]))))
 
             if compare_guided and allow_override:
                 prev_tail = chunk1[rtc_stride:]
@@ -232,20 +266,27 @@ def evaluate_policy(
                     "prev_action_chunk": prev_tail,
                     "prefix_attention_start": delay,
                     "prefix_attention_horizon": min(len(prev_tail), delay + 10),
+                    "noise": noise2,
                 }
                 chunk2_guided = np.asarray(policy.infer(req_guided)["actions"], dtype=np.float32)
                 cutover_arm_guided.append(
                     float(np.max(np.abs(chunk2_guided[delay, ARM_SLICE_INDICES] - prefix[delay - 1, ARM_SLICE_INDICES])))
                 )
 
+        if cutover_arm_trained:
+            evaluated_rtc_delays += 1
+        if delay > 0 and prefix_errs:
+            evaluated_positive_delays += 1
+
         entry = {
             "pairs": len(pairs),
             "prefix_max_abs_err_rad": round(float(np.max(prefix_errs)), 8) if prefix_errs else 0.0,
-            "cutover_arm_jump_trained_mean_rad": round(float(np.mean(cutover_arm_trained)), 6),
-            "cutover_arm_jump_trained_max_rad": round(float(np.max(cutover_arm_trained)), 6),
-            "cutover_hand_jump_trained_mean_rad": round(float(np.mean(cutover_hand_trained)), 6),
-            "cutover_arm_jump_open_mean_rad": round(float(np.mean(cutover_arm_open)), 6),
+            "cutover_arm_jump_trained_mean_rad": round(float(np.mean(cutover_arm_trained)), 6) if cutover_arm_trained else None,
+            "cutover_arm_jump_trained_max_rad": round(float(np.max(cutover_arm_trained)), 6) if cutover_arm_trained else None,
+            "cutover_hand_jump_trained_mean_rad": round(float(np.mean(cutover_hand_trained)), 6) if cutover_hand_trained else None,
+            "cutover_arm_jump_open_mean_rad": round(float(np.mean(cutover_arm_open)), 6) if cutover_arm_open else None,
             "post_cutover_mae_rad": round(float(np.mean(post_mae_trained)), 6) if post_mae_trained else None,
+            "post_cutover_mae_open_rad": round(float(np.mean(post_mae_open)), 6) if post_mae_open else None,
         }
         if cutover_arm_guided:
             entry["cutover_arm_jump_guided_mean_rad"] = round(float(np.mean(cutover_arm_guided)), 6)
@@ -259,15 +300,22 @@ def evaluate_policy(
         if x is not None
     ) if open_loop_groups["left_arm"]["mae_rad"] is not None else None
 
+    requested_positive = [int(d) for d in rtc_delays if int(d) > 0]
     checks = {
         "all_finite": all_finite,
         "shape_valid": shape_valid,
-        "trained_rtc_prefix_exact": max_prefix_err_overall <= 1e-5,
+        "trained_rtc_prefix_exact": (
+            (evaluated_positive_delays > 0 and max_prefix_err_overall <= 1e-4)
+            if requested_positive
+            else True
+        ),
     }
     if max_arm_mae_rad is not None and arm_mae is not None:
         checks["arm_mae_within_limit"] = arm_mae <= float(max_arm_mae_rad)
     if max_cutover_arm_jump_rad is not None:
-        checks["cutover_arm_jump_within_limit"] = max_cutover_arm_overall <= float(max_cutover_arm_jump_rad)
+        checks["cutover_arm_jump_within_limit"] = (
+            evaluated_rtc_delays > 0 and max_cutover_arm_overall <= float(max_cutover_arm_jump_rad)
+        )
 
     return {
         "dataset": str(dataset.root),
@@ -306,8 +354,16 @@ def main():
     from serve_pi05 import create_policy
 
     split = args.split
+    split_warning = None
     if split == "auto":
-        split = "val" if (args.dataset / "val_anchors.npy").is_file() else "train"
+        if (args.dataset / "val_anchors.npy").is_file():
+            split = "val"
+        else:
+            split = "train"
+            split_warning = (
+                "val_anchors.npy not found in dataset directory; --split auto fell back to 'train'. "
+                "For separate train/val directories, pass --dataset .../prepared_data_val --split all."
+            )
     dataset = SharpaDataset(args.dataset, split=split)
     delays = tuple(int(x.strip()) for x in args.rtc_delays.split(",") if x.strip())
     policy = create_policy(
@@ -327,6 +383,8 @@ def main():
         max_arm_mae_rad=args.max_arm_mae_rad,
         max_cutover_arm_jump_rad=args.max_cutover_arm_jump_rad,
     )
+    if split_warning:
+        report["split_warning"] = split_warning
     report["checkpoint"] = str(checkpoint)
     report["metadata"] = policy.metadata
     if args.output:

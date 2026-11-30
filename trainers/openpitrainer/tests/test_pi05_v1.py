@@ -658,11 +658,12 @@ def test_v1_bundled_adapter_is_self_contained(tmp_path):
     assert "contract_version" not in wb and "state_clip_range" not in wb and "serve_entrypoint" not in wb
     assert (cp / "adapter/pi05_rxmotion_3rgb.json").is_file()
     assert (cp / "adapter/pi05_rtc_rxmotion.py").is_file()
+    assert (cp / "adapter/eval_pi05.py").is_file()
     subprocess.run(
         [
             sys.executable,
             "-c",
-            "import action_postprocess, serve_pi05, pi05_rxmotion, pi05_rtc_rxmotion, infer; "
+            "import action_postprocess, serve_pi05, pi05_rxmotion, pi05_rtc_rxmotion, eval_pi05, infer; "
             "assert serve_pi05.PI05_CONTRACT_VERSION == 'pi05_sharpa_v1.0'",
         ],
         cwd=cp / "adapter",
@@ -813,3 +814,298 @@ def test_async_joint58_rtc_controller_full_cycle_and_starvation_recovery():
     assert cmd_hold is not None and st_hold["holding"] is True and ctrl.underflows == 1
     cmd_timeout, st_timeout = ctrl.next_command(t_starve + period_ns, now_mono=10.5)
     assert cmd_timeout is None and st_timeout["fault"] is not None
+
+
+def test_plan_d_ridge_calibration_and_suffix_tail_masking():
+    from flax import nnx
+    from model import fit_expanded_readout_ridge, update_expanded_readout_in_state
+    from openpi.training import config as native_config, sharding
+    from train import vendor_module
+
+    # 1) Ridge calibration recovers exact linear readout on synthetic features and reduces MSE sharply.
+    rng = np.random.default_rng(7)
+    h = rng.standard_normal((512, 64)).astype(np.float32)
+    true_w = rng.standard_normal((64, 26)).astype(np.float32) * 0.25
+    true_b = rng.standard_normal((26,)).astype(np.float32) * 0.5
+    y = h @ true_w + true_b + rng.standard_normal((512, 26)).astype(np.float32) * 0.05
+    w_fit, b_fit, stats = fit_expanded_readout_ridge(h, y, ridge_lambda=0.1)
+    assert w_fit.shape == (64, 26) and b_fit.shape == (26,)
+    assert stats["after_mse"] < 0.05 * stats["before_mse"]
+
+    # 2) Suffix tail attention masking prevents padded tail rows from leaking into valid action tokens,
+    #    and update_expanded_readout_in_state updates both params and ema_params while preserving 0:32.
+    cfg = SharpaConfig(
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        action_horizon=8,
+        max_token_len=16,
+        dtype="float32",
+        train_time_rtc_max_delay=0,
+    )
+    net = cfg.create(jax.random.key(0))
+    obs = SharpaObservation(
+        images={
+            "base_0_rgb": jnp.zeros((1, 224, 224, 3), dtype=jnp.float32),
+            "left_wrist_0_rgb": jnp.zeros((1, 224, 224, 3), dtype=jnp.float32),
+            "right_wrist_0_rgb": jnp.zeros((1, 224, 224, 3), dtype=jnp.float32),
+        },
+        image_masks={
+            "base_0_rgb": jnp.ones((1,), dtype=jnp.bool_),
+            "left_wrist_0_rgb": jnp.ones((1,), dtype=jnp.bool_),
+            "right_wrist_0_rgb": jnp.ones((1,), dtype=jnp.bool_),
+        },
+        state=jnp.zeros((1, 58), dtype=jnp.float32),
+        tokenized_prompt=jnp.ones((1, 16), dtype=jnp.int32),
+        tokenized_prompt_mask=jnp.ones((1, 16), dtype=jnp.bool_),
+        action_valid=jnp.array([[True, True, False, False, False, False, False, False]]),
+    )
+    act_a = jnp.zeros((1, 8, 58), dtype=jnp.float32)
+    act_b = act_a.at[:, 2:, :].set(5.0)
+    loss_a = net.compute_loss(jax.random.key(99), obs, act_a, train=True)
+    loss_b = net.compute_loss(jax.random.key(99), obs, act_b, train=True)
+    np.testing.assert_allclose(np.asarray(loss_a), np.asarray(loss_b), atol=1e-6)
+
+    feats, targs, keep = net.calibration_features(jax.random.key(99), obs, act_a)
+    assert feats.shape == (1, 8, 64) and targs.shape == (1, 8, 26)
+    assert int(jnp.sum(keep)) == 2
+
+    vendor = vendor_module()
+    mesh = sharding.make_mesh(len(jax.devices()))
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    data_shard = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(sharding.DATA_AXIS))
+    train_cfg = native_config.TrainConfig(
+        name="cal", exp_name="cal", model=cfg, freeze_filter=nnx.Nothing, ema_decay=0.99
+    )
+    tstate, state_shard = vendor.init_train_state(train_cfg, jax.random.key(0), mesh, resume=False)
+    old_prefix_k = np.asarray(tstate.params["action_out_proj"]["kernel"].value[:, :32]).copy()
+    old_treedef = jax.tree_util.tree_structure(tstate)
+    with sharding.set_mesh(mesh):
+        updated = update_expanded_readout_in_state(
+            tstate,
+            jax.device_put(jnp.asarray(w_fit), replicated),
+            jax.device_put(jnp.asarray(b_fit), replicated),
+            state_sharding=state_shard,
+        )
+    assert jax.tree_util.tree_structure(updated) == old_treedef
+    np.testing.assert_array_equal(np.asarray(updated.params["action_out_proj"]["kernel"].value[:, :32]), old_prefix_k)
+    np.testing.assert_allclose(np.asarray(updated.params["action_out_proj"]["kernel"].value[:, 32:]), w_fit, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(updated.ema_params["action_out_proj"]["kernel"].value[:, 32:]), w_fit, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(updated.ema_params["action_out_proj"]["bias"].value[32:]), b_fit, atol=1e-6)
+    # Verify calibrated FSDP state feeds directly into donated vendor.train_step without sharding or aliasing errors.
+    batch_size = max(2, len(jax.devices()))
+    obs_b = jax.tree.map(lambda x: jnp.repeat(x, batch_size, axis=0), obs)
+    act_b_sharded = jax.device_put(jnp.repeat(act_a, batch_size, axis=0), data_shard)
+    obs_b_sharded = jax.device_put(obs_b, data_shard)
+    step_fn = jax.jit(
+        lambda r, s, b: vendor.train_step(train_cfg, r, s, b),
+        in_shardings=(replicated, state_shard, data_shard),
+        out_shardings=(state_shard, replicated),
+        donate_argnums=(1,),
+    )
+    with sharding.set_mesh(mesh):
+        stepped, info = step_fn(jax.random.key(1), updated, (obs_b_sharded, act_b_sharded))
+    assert int(stepped.step) == 1 and np.isfinite(float(info["loss"]))
+
+
+def test_prepare_source_contracts_no_sibling_leakage_and_timestamp_gap(tmp_path):
+    from prepare import _load_source_contracts, compute_stats_diagnostics
+
+    src = tmp_path / "washed_src"
+    # 4 washed segments with episode IDs 5, 6, 7, 8:
+    # 5 and 6 belong to source recording 100; 7 belongs to 101; 8 is excluded by training_selection.json.
+    make_source(src, lengths=(5, 5, 6, 5))
+    (src / "meta/training_selection.json").write_text(
+        json.dumps({"training_episode_indices": [5, 6, 7]})
+    )
+    (src / "meta/temporal_quality.json").write_text(
+        json.dumps({"invalid_by_episode": {"5": {"action.right_arm_joint_pos": [[4, 5]]}, "6": {}, "7": {}}})
+    )
+    (src / "meta/segment_mapping.json").write_text(
+        json.dumps(
+            [
+                {"washed_episode": 5, "source_episode": 100},
+                {"washed_episode": 6, "source_episode": 100},
+                {"washed_episode": 7, "source_episode": 101},
+                {"washed_episode": 8, "source_episode": 102},
+            ]
+        )
+    )
+    sels, qual, groups, holdout = _load_source_contracts([str(src)])
+    assert sels[str(src.resolve())] == [5, 6, 7]
+    assert "action.right_arm_joint_pos" in qual[str(src.resolve())]["5"]
+    assert groups[str(src.resolve())][5] == groups[str(src.resolve())][6] == 100
+    assert holdout == {}
+
+    out = tmp_path / "prepared_grouped"
+    prepare(
+        [str(src)],
+        out,
+        selections=sels,
+        quality=qual,
+        val_ratio=0.5,
+        split_seed=7,
+        recording_groups=groups,
+    )
+    split = json.loads((out / "split.json").read_text())
+    assert split["mode"] == "source_recording_group_random"
+    # Sibling segments 0 and 1 (washed IDs 5 and 6, source recording 100) MUST stay on the same side.
+    assert (0 in split["train_episodes"]) == (1 in split["train_episodes"])
+    # Excluded segment 8 must not exist in metadata episodes.
+    meta = json.loads((out / "metadata.json").read_text())
+    assert [e["source_episode"] for e in meta["episodes"]] == [5, 6, 7]
+    # Swapping train/val anchors must fail validate().
+    report = validate(out, decode=False)
+    assert report["episodes"] == 3
+    a_tr = np.load(out / "anchors.npy")
+    a_va = np.load(out / "val_anchors.npy")
+    np.save(out / "anchors.npy", a_va)
+    np.save(out / "val_anchors.npy", a_tr)
+    with pytest.raises(ValueError, match="outside split.json"):
+        validate(out, decode=False)
+
+    # Collapsed quantile with a single excursion must be flagged rather than hidden as ratio=1.0.
+    arr = np.zeros((1000, 58), dtype=np.float32)
+    arr[0, 12] = 0.1
+    st = {
+        k: {
+            "q01": np.quantile(arr, 0.01, axis=0).tolist(),
+            "q99": np.quantile(arr, 0.99, axis=0).tolist(),
+            "min": arr.min(0).tolist(),
+            "max": arr.max(0).tolist(),
+        }
+        for k in ("state", "actions")
+    }
+    diag = compute_stats_diagnostics(st, arr, arr)
+    assert 12 in diag["actions"]["collapsed_quantile_outlier_dims"]
+    assert diag["actions"]["max_minmax_to_q98_ratio"] > 1e4
+
+
+def test_serving_client_continuity_queue_bounds_and_eval_gate_hardening(tmp_path, monkeypatch):
+    from bbox import BOX_QUERIES, LEGACY_QUERY_IDS, encode_bbox_queries
+    from dlc_worker import verify_final_archive
+    from infer import _canonicalize_model_dict
+
+    # 1) Legacy schema v1 query encoding remains stable when queries are supplied.
+    assert encode_bbox_queries(1, queries=BOX_QUERIES[1]) == LEGACY_QUERY_IDS
+
+    # 2) Frozen SharpaConfig reconstructed from JSON lists stays hashable.
+    cfg_dict = {
+        "bbox_query_token_ids": [[1, 2], [3, 4]],
+        "bbox_query_coord_counts": [4, 4],
+    }
+    sc = SharpaConfig(**_canonicalize_model_dict(cfg_dict))
+    assert isinstance(hash(sc), int)
+
+    # 3) Fractional-epoch archive verification accepts rounded integer steps.
+    verify_final_archive({"step": 12108, "epoch": 9.999707431}, {"steps": 12108, "epochs": 10, "steps_per_epoch": 1709})
+
+    # 4) serve_pi05 rejects num_steps <= 0 and reports raw prefix drift before snapping.
+    class DriftingBackend:
+        def __init__(self, drift=0.0):
+            self.drift = drift
+
+        def infer(self, inputs):
+            out = np.zeros((50, 58), dtype=np.float32) + 0.1
+            if "action_prefix" in inputs and inputs.get("prefix_length", 0) > 0:
+                n = int(inputs["prefix_length"])
+                out[:n] = inputs["action_prefix"][:n] + self.drift
+            return {"actions": out}
+
+    manifest = {
+        "contract_version": PI05_CONTRACT_VERSION,
+        "normalization": "q01q99",
+        "state_clip_range": [-1.0, 1.0],
+        "model": {"action_horizon": 50, "action_dim": 58, "train_time_rtc_max_delay": 10},
+        "dataset": {"fps": 30, "tasks": ["task"], "visual_preprocessing": {}},
+    }
+    server = Pi05SharpaPolicy(DriftingBackend(drift=0.005), manifest, rtc_mode="trained", allow_mode_override=True)
+    imgs = {c: np.zeros((32, 32, 3), dtype=np.uint8) for c in CAMERAS}
+    with pytest.raises(ValueError, match="num_steps"):
+        server.infer({"images": imgs, "state": np.zeros(58, np.float32), "num_steps": 0})
+    pref = np.zeros((4, 58), dtype=np.float32)
+    resp = server.infer({"images": imgs, "state": np.zeros(58, np.float32), "action_prefix": pref, "prefix_length": 4})
+    assert np.isclose(resp["raw_prefix_max_abs_err_rad"], 0.005, atol=1e-6)
+    np.testing.assert_array_equal(resp["actions"][:4], pref)
+
+    # 5) 2-RGB WashCrop config now carries velocity limits, and Pi05Joint58Client enforces cross-chunk continuity
+    #    and refuses prefix exemption when server runs in 'off' mode.
+    cfg_2rgb = json.loads(
+        (Path(__file__).resolve().parents[1] / "scripts/sharpa_pi05/pi05_washcrop_rxmotion.json").read_text()
+    )
+    assert cfg_2rgb["postprocess"]["max_arm_speed_rad_s"] == 0.8
+    cfg_3rgb = json.loads(
+        (Path(__file__).resolve().parents[1] / "scripts/sharpa_pi05/pi05_rxmotion_3rgb.json").read_text()
+    )
+    client = Pi05Joint58Client(cfg_3rgb, mode="joint")
+
+    class OffServer:
+        def infer(self, obs):
+            return {"actions": np.ones((50, 58), dtype=np.float32), "rtc_mode": "off", "prefix_length": 0}
+
+    snap = {
+        "left_arm": np.zeros(7, np.float32),
+        "left_hand": np.zeros(22, np.float32),
+        "right_arm": np.zeros(7, np.float32),
+        "right_hand": np.zeros(22, np.float32),
+        **imgs,
+        "rtc/action_prefix": np.zeros((4, 58), np.float32),
+        "rtc/inference_delay": 4,
+    }
+    frames_1 = client.infer(OffServer(), snap, "task")
+    # In 'off' mode, row 0 must NOT be exempted from rate limit (max arm step = 0.8/30 = 0.0267 rad).
+    assert float(np.max(np.abs(frames_1[0]["left_arm"]))) <= 0.8 / 30.0 + 1e-5
+    # Consecutive serial chunk with lagging feedback must continue from frames_1[7], not jump back to state=0.
+    frames_2 = client.infer(OffServer(), snap, "task")
+    boundary_arm_step = float(np.max(np.abs(frames_2[0]["left_arm"] - frames_1[7]["left_arm"])))
+    assert boundary_arm_step <= 0.8 / 30.0 + 1e-5
+
+    # 6) Joint58RTCQueue rejects expired bootstrap plans and bounds memory across 500 accepts.
+    q = Joint58RTCQueue(hz=30.0, horizon=50, action_dim=58)
+    chunk = np.zeros((50, 58), dtype=np.float32)
+    assert q.accept(chunk, anchor_ns=1_000_000_000, delay=0, now_ns=5_000_000_000) is False
+    t = 10_000_000_000
+    for step_i in range(500):
+        t_cur = t + step_i * 100_000_000
+        assert q.accept(chunk, anchor_ns=t_cur, delay=0 if step_i == 0 else 4, now_ns=t_cur)
+    assert len(q.plans) < 50
+
+    # 7) eval_pi05 fails gate on delay=0 jump violation, 0 RTC pairs, and raw prefix drift.
+    monkeypatch.setenv("OPENPI_VIDEO_BACKEND", "pyav")
+    src = tmp_path / "eval_src"
+    make_source(src, lengths=(15,))
+    prep_out = tmp_path / "eval_prep"
+    prepare([str(src)], prep_out)
+    ds = SharpaDataset(prep_out)
+
+    class JumpingPolicy:
+        cameras = CAMERAS
+        horizon = 50
+        max_delay = 10
+        allow_mode_override = True
+
+        def __init__(self):
+            self.calls = 0
+
+        def infer(self, obs):
+            self.calls += 1
+            val = 0.0 if self.calls % 2 == 1 else 5.0
+            return {"actions": np.full((50, 58), val, dtype=np.float32), "raw_prefix_max_abs_err_rad": 0.005}
+
+    rep_delay0 = evaluate_policy(
+        JumpingPolicy(), ds, max_samples=4, rtc_delays=(0,), rtc_stride=4, max_cutover_arm_jump_rad=0.1
+    )
+    assert rep_delay0["checks"]["cutover_arm_jump_within_limit"] is False
+    assert rep_delay0["gate_passed"] is False
+
+    rep_nopairs = evaluate_policy(
+        JumpingPolicy(), ds, max_samples=4, rtc_delays=(4,), rtc_stride=40, max_cutover_arm_jump_rad=0.1
+    )
+    assert rep_nopairs["checks"]["trained_rtc_prefix_exact"] is False
+    assert rep_nopairs["checks"]["cutover_arm_jump_within_limit"] is False
+    assert rep_nopairs["gate_passed"] is False
+
+    rep_drift = evaluate_policy(
+        JumpingPolicy(), ds, max_samples=4, rtc_delays=(4,), rtc_stride=4
+    )
+    assert rep_drift["checks"]["trained_rtc_prefix_exact"] is False
+    assert rep_drift["gate_passed"] is False

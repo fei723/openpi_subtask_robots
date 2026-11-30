@@ -49,26 +49,42 @@ class ContractTests(unittest.TestCase):
         )
 
     def test_projection_expansion_only(self):
+        rng = np.random.default_rng(0)
+        w_in = rng.standard_normal((32, 1024)).astype(np.float32) * 0.2
+        w_out = rng.standard_normal((1024, 32)).astype(np.float32) * 0.02
+        # Concentrate readout energy in 256 channels to verify active-channel selection
+        w_out[256:, :] *= 0.01
         old = {
-            "action_in_proj": {"kernel": np.ones((32, 8), np.float32)},
+            "action_in_proj": {"kernel": w_in},
             "action_out_proj": {
-                "kernel": np.ones((8, 32), np.float32),
+                "kernel": w_out,
                 "bias": np.ones(32, np.float32),
             },
             "PaliGemma": {"test": np.ones((2, 2), np.float32)},
         }
         ref = {
-            "action_in_proj": {"kernel": jax.ShapeDtypeStruct((58, 8), jnp.float32)},
+            "action_in_proj": {"kernel": jax.ShapeDtypeStruct((58, 1024), jnp.float32)},
             "action_out_proj": {
-                "kernel": jax.ShapeDtypeStruct((8, 58), jnp.float32),
+                "kernel": jax.ShapeDtypeStruct((1024, 58), jnp.float32),
                 "bias": jax.ShapeDtypeStruct((58,), jnp.float32),
             },
             "PaliGemma": {"test": jax.ShapeDtypeStruct((2, 2), jnp.float32)},
         }
         out = expand_projection_weights(old, ref)
-        np.testing.assert_array_equal(out["action_in_proj"]["kernel"][:32], 1)
-        np.testing.assert_array_equal(out["action_in_proj"]["kernel"][32:], 0)
+        np.testing.assert_array_equal(out["action_in_proj"]["kernel"][:32], w_in)
+        np.testing.assert_array_equal(out["action_out_proj"]["kernel"][:, :32], w_out)
         np.testing.assert_array_equal(out["action_out_proj"]["kernel"][:, 32:], 0)
+        np.testing.assert_array_equal(out["action_out_proj"]["bias"][32:], 0)
+        # Plan D Step 1: expanded input rows match pretrained norm, stay inside top-256 active channels,
+        # and are strictly orthogonal to pretrained dims 0:32 and to each other.
+        in_new = out["action_in_proj"]["kernel"][32:]
+        expected_norm = float(np.mean(np.linalg.norm(w_in, axis=1)))
+        np.testing.assert_allclose(np.linalg.norm(in_new, axis=1), expected_norm, rtol=1e-5)
+        np.testing.assert_array_equal(in_new[:, 256:], 0.0)
+        self.assertLess(float(np.max(np.abs(in_new @ w_in.T))), 1e-4)
+        self.assertLess(float(np.max(np.abs(in_new @ w_out))), 1e-4)
+        gram = (in_new / expected_norm) @ (in_new / expected_norm).T
+        np.testing.assert_allclose(gram, np.eye(26), atol=1e-5)
         self.assertIs(out["PaliGemma"]["test"], old["PaliGemma"]["test"])
         ref["PaliGemma"]["test"] = jax.ShapeDtypeStruct((2, 3), jnp.float32)
         with self.assertRaises(ValueError):

@@ -66,7 +66,7 @@ def query_coord_counts(version):
 
 
 def encode_bbox_queries(version, *, queries=None):
-    if version == 1 and queries is None:
+    if version == 1 and (queries is None or tuple(queries) == BOX_QUERIES[1]):
         return LEGACY_QUERY_IDS
 
     import sentencepiece

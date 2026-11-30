@@ -34,6 +34,11 @@ def _prune_older_train_states(archive: Path, current_step: int) -> list[int]:
         marker = json.loads(marker_path.read_text())
         marker["train_state_archived"] = False
         marker["train_state_pruned_by_step"] = int(current_step)
+        if isinstance(marker.get("files"), list):
+            marker["files"] = [
+                item for item in marker["files"]
+                if not str(item.get("path", "")).startswith("train_state/")
+            ]
         _write_json_atomic(marker_path, marker)
         pruned_steps.append(step)
     return pruned_steps
@@ -69,13 +74,23 @@ def archive_checkpoint(
 
     for p in files:
         (target / p.relative_to(source)).parent.mkdir(parents=True, exist_ok=True)
+    stale_marker = target / "archive_complete.json"
+    if stale_marker.is_file():
+        stale_marker.unlink()
 
     def copy(p):
         dst = target / p.relative_to(source)
-        with p.open("rb") as reader, dst.open("wb") as writer:
-            shutil.copyfileobj(reader, writer, 8 * 1024 * 1024)
-        if dst.stat().st_size != p.stat().st_size:
-            raise OSError(f"Incomplete checkpoint copy: {dst}")
+        tmp = dst.with_name(dst.name + ".tmp")
+        try:
+            with p.open("rb") as reader, tmp.open("wb") as writer:
+                shutil.copyfileobj(reader, writer, 8 * 1024 * 1024)
+            if tmp.stat().st_size != p.stat().st_size:
+                raise OSError(f"Incomplete checkpoint copy: {dst}")
+            tmp.replace(dst)
+        except BaseException:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+            raise
         return {"path": str(p.relative_to(source)), "bytes": p.stat().st_size}
 
     with ThreadPoolExecutor(max_workers=8) as pool:

@@ -298,6 +298,11 @@ class Joint58RTCQueue:
             rows.append(sampled[0])
         return np.asarray(rows, dtype=np.float32)
 
+    def _prune_expired(self, now_ns: int, *, retention_ns: int = 2_000_000_000) -> None:
+        floor_ns = now_ns - retention_ns
+        while len(self.plans) > 2 and self.plans[1][0] <= floor_ns:
+            self.plans.popleft()
+
     def accept(
         self,
         actions: np.ndarray,
@@ -307,14 +312,18 @@ class Joint58RTCQueue:
         *,
         meta: dict | None = None,
     ) -> bool:
-        """Accept a new conditioned chunk if its cutover is still in the future (or initial)."""
+        """Accept a new conditioned chunk if it still has future targets (and cutover is not late)."""
         arr = np.asarray(actions, dtype=np.float32)
         if arr.shape != (self.horizon, self.action_dim) or not np.isfinite(arr).all():
             raise ValueError(f"Expected finite ({self.horizon}, {self.action_dim}) actions")
         activation_ns = anchor_ns + round(delay * self.period_ns)
+        end_ns = anchor_ns + round(self.horizon * self.period_ns)
+        if end_ns <= now_ns:
+            return False
         if self.plans and activation_ns < now_ns:
             return False
         self.plans.append((activation_ns, anchor_ns, arr.copy(), dict(meta or {})))
+        self._prune_expired(now_ns)
         return True
 
     def remaining_actions(self, stamp_ns: int) -> int:

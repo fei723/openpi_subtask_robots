@@ -30,7 +30,7 @@ def vectors(table, key, width):
 
 
 def compute_stats_diagnostics(stats, state_array, action_array, *, narrow_band_rad=0.05):
-    """Audit q01/q99 tails, minmax compression ratios, and narrow-band joints."""
+    """Audit q01/q99 tails, minmax compression ratios, and narrow-band / collapsed-quantile joints."""
     diagnostics = {}
     for name, array in (("state", state_array), ("actions", action_array)):
         raw = stats[name]
@@ -42,7 +42,15 @@ def compute_stats_diagnostics(stats, state_array, action_array, *, narrow_band_r
         mm_span = vmax - vmin
         qnorm = (array.astype(np.float64) - q01) / (q_span + 1e-6) * 2.0 - 1.0
         abs_qnorm = np.abs(qnorm)
-        ratios = np.where(q_span >= 1e-6, mm_span / np.maximum(q_span, 1e-6), 1.0)
+        # Do not hide a collapsed quantile (q99 == q01) that still has real excursions (mm_span > 0).
+        ratios = np.where(
+            q_span >= 1e-6,
+            mm_span / np.maximum(q_span, 1e-6),
+            np.where(mm_span >= 1e-6, mm_span / 1e-6, 1.0),
+        )
+        collapsed_outlier_dims = [
+            int(i) for i in np.flatnonzero((q_span < 1e-6) & (mm_span >= 1e-6))
+        ]
         order = np.argsort(ratios)[::-1][:5]
         diagnostics[name] = {
             "count": int(len(array)),
@@ -51,6 +59,7 @@ def compute_stats_diagnostics(stats, state_array, action_array, *, narrow_band_r
             "below_minus_one_frame_rate": float(np.mean(np.any(qnorm < -1.0, axis=1))) if len(array) else 0.0,
             "max_minmax_to_q98_ratio": float(np.max(ratios)),
             "narrow_band_dims": [int(i) for i in np.flatnonzero(q_span < narrow_band_rad)],
+            "collapsed_quantile_outlier_dims": collapsed_outlier_dims,
             "top_span_ratio_dims": [
                 {
                     "dim": int(i),
@@ -64,6 +73,86 @@ def compute_stats_diagnostics(stats, state_array, action_array, *, narrow_band_r
     return diagnostics
 
 
+def _load_source_contracts(
+    sources,
+    *,
+    ignore_selection: bool = False,
+    ignore_quality: bool = False,
+    ignore_holdout_split: bool = False,
+):
+    """Discover per-source selection, temporal quality, segment-to-recording grouping, and holdout split."""
+    selections = {}
+    quality = {}
+    recording_groups = {}
+    holdout_val_episodes = {}
+    has_any_selection = False
+    has_any_quality = False
+
+    for source in sources:
+        root = Path(source).resolve()
+        root_str = str(root)
+        dataset_meta_path = root / "dataset.json"
+        dataset_meta = json.loads(dataset_meta_path.read_text()) if dataset_meta_path.is_file() else {}
+
+        sel_path = root / "meta/training_selection.json"
+        if not sel_path.is_file():
+            sel_path = root / "train_episodes.json"
+        if not ignore_selection:
+            if sel_path.is_file():
+                sel_doc = json.loads(sel_path.read_text())
+                if "training_episode_indices" in sel_doc:
+                    selections[root_str] = [int(x) for x in sel_doc["training_episode_indices"]]
+                    has_any_selection = True
+            elif dataset_meta.get("generic_all_episode_training_allowed") is False:
+                raise FileNotFoundError(
+                    f"Source {root} forbids all-episode training (dataset.json) but lacks meta/training_selection.json"
+                )
+
+        if not ignore_quality:
+            tq_path = root / "meta/temporal_quality.json"
+            if not tq_path.is_file():
+                tq_path = root / "temporal_quality.json"
+            if tq_path.is_file():
+                tq_doc = json.loads(tq_path.read_text())
+                if isinstance(tq_doc.get("invalid_by_episode"), dict):
+                    quality[root_str] = {
+                        str(k): v for k, v in tq_doc["invalid_by_episode"].items()
+                    }
+                    has_any_quality = True
+                elif isinstance(tq_doc.get("episodes"), dict):
+                    quality[root_str] = {
+                        str(k): (v.get("invalid_by_feature", {}) if isinstance(v, dict) else {})
+                        for k, v in tq_doc["episodes"].items()
+                    }
+                    has_any_quality = True
+
+        seg_path = root / "meta/segment_mapping.json"
+        if seg_path.is_file():
+            seg_doc = json.loads(seg_path.read_text())
+            if isinstance(seg_doc, list):
+                group_map = {}
+                for row in seg_doc:
+                    if isinstance(row, dict) and "washed_episode" in row and "source_episode" in row:
+                        group_map[int(row["washed_episode"])] = int(row["source_episode"])
+                if group_map:
+                    recording_groups[root_str] = group_map
+
+        if not ignore_holdout_split:
+            hs_path = root / "meta/holdout_split.json"
+            if hs_path.is_file():
+                hs_doc = json.loads(hs_path.read_text())
+                val_segs = hs_doc.get("val_washed_segments", hs_doc.get("val_episodes"))
+                if isinstance(val_segs, list) and val_segs:
+                    holdout_val_episodes[root_str] = {int(x) for x in val_segs}
+
+    return (
+        selections if has_any_selection else None,
+        quality if has_any_quality else None,
+        recording_groups,
+        holdout_val_episodes,
+    )
+
+
 def prepare(
     sources,
     output,
@@ -74,6 +163,8 @@ def prepare(
     prompt_overrides=None,
     val_ratio=0.0,
     split_seed=42,
+    recording_groups=None,
+    holdout_val_episodes=None,
 ):
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -146,9 +237,24 @@ def prepare(
         if len(source_eps) != info["total_episodes"]:
             raise ValueError("Episode count mismatch")
         eid = np.full(len(table), -1, dtype=np.int32)
-        selected = set(selections[str(root)]) if selections is not None else {int(r["episode_index"]) for r in source_eps}
+        if selections is not None and str(root) in selections:
+            selected = set(selections[str(root)])
+        else:
+            selected = {int(r["episode_index"]) for r in source_eps}
         if not selected <= {int(r["episode_index"]) for r in source_eps}:
             raise ValueError("Selected recording is missing")
+        source_quality = quality.get(str(root), {}) if quality is not None else {}
+        source_groups = (recording_groups or {}).get(str(root), {})
+        if not source_groups:
+            seg_path = root / "meta/segment_mapping.json"
+            if seg_path.is_file():
+                seg_doc = json.loads(seg_path.read_text())
+                if isinstance(seg_doc, list):
+                    source_groups = {
+                        int(row["washed_episode"]): int(row["source_episode"])
+                        for row in seg_doc
+                        if isinstance(row, dict) and "washed_episode" in row and "source_episode" in row
+                    }
         kept = []
         for row in source_eps:
             a, b = int(row["dataset_from_index"]), int(row["dataset_to_index"])
@@ -184,7 +290,7 @@ def prepare(
                 }
             eid[a:b] = len(episodes)
             kept.append(np.arange(a, b))
-            masks = quality[str(root)][str(row["episode_index"])] if quality is not None else {}
+            masks = source_quality.get(str(row["episode_index"]), {})
             obs = np.ones(b - a, dtype=bool)
             act = np.ones(b - a, dtype=bool)
             for prefix, valid in (("observation.state", obs), ("action", act)):
@@ -196,24 +302,32 @@ def prepare(
                         if not 0 <= lo < hi <= b - a:
                             raise ValueError(f"Invalid mask: {key}: {lo, hi}")
                         valid[lo:hi] = False
-            # Do not cross a missing/bad target, or concatenate disjoint physical time.
+            # Do not cross a missing/bad target or a large timestamp discontinuity (> 1.5 / fps).
             # All masks are a valid prefix, so RTC never receives a bad clean prefix.
-            local = np.arange(b - a)
-            ends = np.minimum.accumulate(np.where(~act, local, b - a)[::-1])[::-1]
+            length = b - a
+            local = np.arange(length, dtype=np.int64)
+            barrier = np.full(length, length, dtype=np.int64)
+            if length > 1:
+                dt_gap = np.diff(ts[a:b]) > (1.5 / float(info["fps"]))
+                barrier[:-1] = np.where(dt_gap, local[:-1] + 1, barrier[:-1])
+            barrier = np.where(~act, local, barrier)
+            ends = np.minimum.accumulate(barrier[::-1])[::-1]
             arrays["obs_valid"].append(obs)
             arrays["action_valid"].append(act)
             arrays["target_end"].append(ends + offset)
-            episodes.append(
-                {
-                    "start": offset,
-                    "end": offset + b - a,
-                    "source": str(root),
-                    "source_episode": int(row["episode_index"]),
-                    "fps": float(info["fps"]),
-                    "videos": videos,
-                }
-            )
-            offset += b - a
+            src_ep_idx = int(row["episode_index"])
+            ep_entry = {
+                "start": offset,
+                "end": offset + length,
+                "source": str(root),
+                "source_episode": src_ep_idx,
+                "fps": float(info["fps"]),
+                "videos": videos,
+            }
+            if src_ep_idx in source_groups:
+                ep_entry["source_recording"] = int(source_groups[src_ep_idx])
+            episodes.append(ep_entry)
+            offset += length
         take = np.concatenate(kept) if kept else np.empty(0, dtype=np.int64)
         for key, val in zip(("state", "actions", "timestamp", "episode", "task"), (state, action, ts, eid, tid), strict=True):
             arrays[key].append(val[take])
@@ -225,13 +339,39 @@ def prepare(
     arrays = {key: np.concatenate(parts) for key, parts in arrays.items()}
     all_valid = arrays["obs_valid"] & arrays["action_valid"]
     split_info = None
-    if val_ratio > 0.0:
-        if len(episodes) < 2:
-            raise ValueError("Episode-level validation split requires at least 2 episodes")
-        num_val = min(len(episodes) - 1, max(1, int(round(len(episodes) * val_ratio))))
-        perm = np.random.default_rng(split_seed).permutation(len(episodes)).tolist()
-        val_ep_ids = sorted(perm[:num_val])
-        train_ep_ids = sorted(perm[num_val:])
+    explicit_holdout = bool(holdout_val_episodes)
+    if val_ratio > 0.0 or explicit_holdout:
+        use_manifest_holdout = False
+        val_ep_ids = []
+        train_ep_ids = []
+        if explicit_holdout:
+            for ep_idx, ep in enumerate(episodes):
+                val_set = holdout_val_episodes.get(ep["source"], set())
+                if ep["source_episode"] in val_set:
+                    val_ep_ids.append(ep_idx)
+                else:
+                    train_ep_ids.append(ep_idx)
+            if val_ep_ids and train_ep_ids:
+                use_manifest_holdout = True
+            elif val_ratio <= 0.0:
+                raise ValueError("Provided holdout_val_episodes produced an empty train or val split")
+        if use_manifest_holdout:
+            split_mode = "source_holdout_manifest"
+        else:
+            # Group washed segments by original source recording so siblings never split across train/val.
+            groups = {}
+            for ep_idx, ep in enumerate(episodes):
+                group_key = (ep["source"], ep.get("source_recording", ep["source_episode"]))
+                groups.setdefault(group_key, []).append(ep_idx)
+            group_keys = list(groups.keys())
+            if len(group_keys) < 2:
+                raise ValueError("Recording-level validation split requires at least 2 distinct source recordings")
+            num_val_groups = min(len(group_keys) - 1, max(1, int(round(len(group_keys) * val_ratio))))
+            perm = np.random.default_rng(split_seed).permutation(len(group_keys)).tolist()
+            val_group_keys = {group_keys[i] for i in perm[:num_val_groups]}
+            val_ep_ids = sorted(ep_idx for gk in val_group_keys for ep_idx in groups[gk])
+            train_ep_ids = sorted(ep_idx for gk in group_keys if gk not in val_group_keys for ep_idx in groups[gk])
+            split_mode = "source_recording_group_random"
         train_ep_set = set(train_ep_ids)
         train_frame_mask = np.isin(arrays["episode"], list(train_ep_set))
         val_frame_mask = ~train_frame_mask
@@ -242,7 +382,7 @@ def prepare(
         np.save(output / "anchors.npy", anchors)
         np.save(output / "val_anchors.npy", val_anchors)
         split_info = {
-            "mode": "episode_level_random",
+            "mode": split_mode,
             "seed": split_seed,
             "val_ratio": val_ratio,
             "train_episodes": train_ep_ids,
@@ -325,7 +465,25 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sources", nargs="+", required=True)
     parser.add_argument("--output", required=True)
-    parser.add_argument("--val-ratio", type=float, default=0.0, help="Optional episode-level held-out validation ratio in [0, 1)")
-    parser.add_argument("--split-seed", type=int, default=42, help="Deterministic seed for episode-level train/val split")
+    parser.add_argument("--val-ratio", type=float, default=0.0, help="Optional recording-level held-out validation ratio in [0, 1)")
+    parser.add_argument("--split-seed", type=int, default=42, help="Deterministic seed for recording-level train/val split")
+    parser.add_argument("--ignore-source-selection", action="store_true", help="Ignore meta/training_selection.json (include all source episodes)")
+    parser.add_argument("--ignore-source-quality", action="store_true", help="Ignore meta/temporal_quality.json invalid frame masks")
+    parser.add_argument("--ignore-holdout-split", action="store_true", help="Ignore meta/holdout_split.json and generate a fresh recording-level split")
     args = parser.parse_args()
-    prepare(args.sources, args.output, val_ratio=args.val_ratio, split_seed=args.split_seed)
+    selections, quality, recording_groups, holdout_val = _load_source_contracts(
+        args.sources,
+        ignore_selection=args.ignore_source_selection,
+        ignore_quality=args.ignore_source_quality,
+        ignore_holdout_split=args.ignore_holdout_split,
+    )
+    prepare(
+        args.sources,
+        args.output,
+        selections=selections,
+        quality=quality,
+        val_ratio=args.val_ratio,
+        split_seed=args.split_seed,
+        recording_groups=recording_groups,
+        holdout_val_episodes=holdout_val if args.val_ratio > 0.0 else None,
+    )

@@ -63,24 +63,34 @@ class WashCropPolicy:
         prompt = observation.get("prompt", self.prompt)
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("Expected a nonempty task prompt")
-        prefix = np.asarray(
-            observation.get("action_prefix", np.empty((0, self.action_dim))), dtype=np.float32
-        )
-        if (
-            prefix.ndim != 2
-            or prefix.shape[1] != self.action_dim
-            or len(prefix) > self.max_delay
-            or not np.isfinite(prefix).all()
-        ):
-            raise ValueError(f"Expected up to {self.max_delay} finite 58-joint RTC prefix rows")
+        raw_prefix = observation.get("action_prefix")
+        if raw_prefix is None:
+            raw_prefix = observation.get("rtc/action_prefix")
+        raw_len = observation.get("prefix_length")
+        if raw_len is None:
+            raw_len = observation.get("rtc/inference_delay")
+        if raw_prefix is None:
+            if raw_len is not None and int(raw_len) > 0:
+                raise ValueError("prefix_length > 0 requires action_prefix")
+            prefix = np.empty((0, self.action_dim), dtype=np.float32)
+            prefix_len = 0
+        else:
+            prefix = np.asarray(raw_prefix, dtype=np.float32)
+            if prefix.ndim != 2 or prefix.shape[1] != self.action_dim or not np.isfinite(prefix).all():
+                raise ValueError(f"Expected finite 2-D (*, {self.action_dim}) RTC prefix rows")
+            prefix_len = len(prefix) if raw_len is None else int(raw_len)
+            if prefix_len < 0 or prefix_len > len(prefix) or prefix_len > self.max_delay:
+                raise ValueError(f"Expected prefix_length in [0, min({len(prefix)}, {self.max_delay})], got {prefix_len}")
+            prefix = prefix[:prefix_len]
         aligned = np.zeros((self.horizon, self.action_dim), dtype=np.float32)
-        aligned[: len(prefix)] = prefix
+        if prefix_len:
+            aligned[:prefix_len] = prefix
         inputs = {
             "images": images,
             "state": state,
             "prompt": prompt,
             "action_prefix": aligned,
-            "prefix_length": len(prefix),
+            "prefix_length": prefix_len,
         }
         result = self.policy.infer(inputs)
         actions = np.asarray(result["actions"])

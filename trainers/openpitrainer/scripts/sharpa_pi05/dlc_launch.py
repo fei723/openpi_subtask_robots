@@ -13,6 +13,7 @@ import subprocess
 import tarfile
 
 from config import DEFAULT_BBOX_LOSS_WEIGHT, PI05_CONTRACT_VERSION, STATE_CLIP_RANGE, build
+from model import PROJECTION_INIT_CONTRACT
 from schedule import DEFAULT_CHECKPOINT_INTERVAL_EPOCHS, training_plan
 from visual_preprocessing import camera_enabled
 
@@ -240,6 +241,8 @@ def build_plan(
     plan.update(
         contract_version=PI05_CONTRACT_VERSION,
         state_clip_range=list(STATE_CLIP_RANGE),
+        projection_init=PROJECTION_INIT_CONTRACT,
+        calibrate_expanded_readout=True,
         model="pi05",
         pretrained=pretrained,
         initialization_checkpoint=str(Path(pretrained) / "params"),

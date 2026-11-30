@@ -150,7 +150,11 @@ class Pi0(_model.BaseModel):
         return tokens, input_mask, ar_mask
 
     def embed_suffix(
-        self, obs: _model.Observation, noisy_actions: _model.Actions, timestep: at.Float[at.Array, "..."]
+        self,
+        obs: _model.Observation,
+        noisy_actions: _model.Actions,
+        timestep: at.Float[at.Array, "..."],
+        action_mask: at.Bool[at.Array, "b ah"] | None = None,
     ) -> tuple[
         at.Float[at.Array, "b s emb"],
         at.Bool[at.Array, "b s"],
@@ -192,7 +196,10 @@ class Pi0(_model.BaseModel):
             action_expert_tokens = action_time_tokens
             adarms_cond = None
         tokens.append(action_expert_tokens)
-        input_mask.append(jnp.ones(action_expert_tokens.shape[:2], dtype=jnp.bool_))
+        if action_mask is None:
+            input_mask.append(jnp.ones(action_expert_tokens.shape[:2], dtype=jnp.bool_))
+        else:
+            input_mask.append(jnp.asarray(action_mask, dtype=jnp.bool_))
         # image/language/state inputs do not attend to action tokens
         ar_mask += [True] + ([False] * (self.action_horizon - 1))
         tokens = jnp.concatenate(tokens, axis=1)

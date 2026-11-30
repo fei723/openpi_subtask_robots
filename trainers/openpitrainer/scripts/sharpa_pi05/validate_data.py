@@ -26,6 +26,22 @@ def validate(root, decode):
         val_ds = SharpaDataset(root, split="val")
         if np.intersect1d(ds.anchors, val_ds.anchors).size:
             raise ValueError("Train and validation anchors overlap")
+        if not np.all(train_frame_mask[ds.anchors]):
+            raise ValueError("Training anchors include frames outside split.json train_episodes")
+        if not np.all(~train_frame_mask[val_ds.anchors]):
+            raise ValueError("Validation anchors include frames outside split.json val_episodes")
+        train_recordings = {
+            (ep["source"], ep.get("source_recording", ep["source_episode"]))
+            for i, ep in enumerate(ds.meta["episodes"])
+            if i in train_eps
+        }
+        val_recordings = {
+            (ep["source"], ep.get("source_recording", ep["source_episode"]))
+            for i, ep in enumerate(ds.meta["episodes"])
+            if i in val_eps
+        }
+        if train_recordings & val_recordings:
+            raise ValueError("Train and validation splits share sibling segments from the same source recording")
     else:
         train_frame_mask = np.ones(ds.meta["frames"], dtype=bool)
         val_ds = None
@@ -85,9 +101,11 @@ def validate(root, decode):
             selected.extend({e["start"]: e for e in picks}.values())
         max_tokens = 0
         for episode in selected:
-            for index in (episode["start"], episode["end"] - 1):
-                anchor = int(np.searchsorted(all_ds.anchors, index))
-                anchor = min(anchor, len(all_ds) - 1)
+            lo = int(np.searchsorted(all_ds.anchors, episode["start"]))
+            hi = int(np.searchsorted(all_ds.anchors, episode["end"]))
+            if lo >= hi:
+                raise ValueError(f"Selected episode {episode['start']}..{episode['end']} has no valid anchors")
+            for anchor in sorted({lo, hi - 1}):
                 sample = all_ds[anchor]
                 for image in sample["images"].values():
                     if (

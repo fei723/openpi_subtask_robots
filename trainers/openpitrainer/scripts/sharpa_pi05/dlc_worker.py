@@ -88,28 +88,36 @@ def stage_videos_to_shm(
 
     source_sizes = {src_str: Path(src_str).stat().st_size for src_str in unique_sources}
     total_bytes = sum(source_sizes.values())
+    # Only charge files not already staged with matching size so restarts reuse /dev/shm cache.
+    needed_bytes = sum(
+        size
+        for src_str, size in source_sizes.items()
+        if not (unique_sources[src_str].exists() and unique_sources[src_str].stat().st_size == size)
+    )
     probe_root = video_shm_root.parent
     probe_root.mkdir(parents=True, exist_ok=True)
     free_shm_bytes = shutil.disk_usage(probe_root).free
     reserve_bytes = int(reserve_gib * 2**30)
-    if free_shm_bytes < total_bytes + reserve_bytes:
+    if free_shm_bytes < needed_bytes + reserve_bytes:
         return {
             "status": "skipped_insufficient_shm",
             "staged_video_files": 0,
             "staged_video_gib": 0.0,
-            "required_video_gib": round(total_bytes / 2**30, 3),
+            "required_video_gib": round(needed_bytes / 2**30, 3),
+            "total_video_gib": round(total_bytes / 2**30, 3),
             "free_shm_gib": round(free_shm_bytes / 2**30, 3),
             "reserve_shm_gib": reserve_gib,
         }
 
     avail_ram = available_memory_bytes() if available_ram_bytes is None else available_ram_bytes
     ram_reserve_bytes = int(ram_reserve_gib * 2**30)
-    if ram_reserve_bytes > 0 and avail_ram is not None and avail_ram < total_bytes + ram_reserve_bytes:
+    if ram_reserve_bytes > 0 and avail_ram is not None and avail_ram < needed_bytes + ram_reserve_bytes:
         return {
             "status": "skipped_insufficient_ram",
             "staged_video_files": 0,
             "staged_video_gib": 0.0,
-            "required_video_gib": round(total_bytes / 2**30, 3),
+            "required_video_gib": round(needed_bytes / 2**30, 3),
+            "total_video_gib": round(total_bytes / 2**30, 3),
             "available_ram_gib": round(avail_ram / 2**30, 3),
             "reserve_ram_gib": ram_reserve_gib,
         }
@@ -184,8 +192,11 @@ def verify_final_archive(latest: dict, plan: dict):
     """Check final archived checkpoint step and epoch against the submitted plan."""
     expected_steps = int(plan["steps"])
     expected_epochs = float(plan["epochs"])
+    steps_per_epoch = int(plan.get("steps_per_epoch") or 0)
+    # Fractional-epoch migrations round the remaining step count to the nearest integer step.
+    epoch_tol = max(1e-6, 0.51 / steps_per_epoch) if steps_per_epoch > 1 else 1e-6
     if int(latest["step"]) != expected_steps or not math.isclose(
-        float(latest["epoch"]), expected_epochs, abs_tol=1e-6
+        float(latest["epoch"]), expected_epochs, abs_tol=epoch_tol
     ):
         raise ValueError(
             f"Final archive mismatch: got step={latest.get('step')} epoch={latest.get('epoch')}, "
@@ -352,9 +363,21 @@ def main(plan_path):
             command += ["--no-keep-local-checkpoint"]
         if plan.get("save_first_update"):
             command += ["--save-first-update"]
+        if "calibrate_expanded_readout" in plan:
+            command += [
+                "--calibrate-expanded-readout"
+                if plan["calibrate_expanded_readout"]
+                else "--no-calibrate-expanded-readout"
+            ]
+        if "calibration_batches" in plan:
+            command += ["--calibration-batches", str(plan["calibration_batches"])]
+        if "calibration_ridge" in plan:
+            command += ["--calibration-ridge", str(plan["calibration_ridge"])]
         if plan.get("resume_checkpoint"):
             checkpoint = Path(plan["resume_checkpoint"])
-            shutil.copytree(checkpoint, checkpoint_root / checkpoint.name)
+            staged_resume = checkpoint_root / checkpoint.name
+            if not staged_resume.exists():
+                shutil.copytree(checkpoint, staged_resume)
             command += [
                 "--resume",
                 "--resume-completed-epochs", str(plan["resume_completed_epochs"]),

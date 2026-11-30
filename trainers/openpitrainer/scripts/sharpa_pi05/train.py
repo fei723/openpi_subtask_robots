@@ -30,7 +30,7 @@ def write_deployment_metadata(checkpoint, manifest):
     adapter.mkdir(exist_ok=True)
     for name in (
         "action_postprocess.py", "bbox.py", "config.py", "model.py", "prepare.py",
-        "dataset.py", "infer.py", "epoch_schedule.py", "visual_preprocessing.py",
+        "dataset.py", "infer.py", "eval_pi05.py", "epoch_schedule.py", "visual_preprocessing.py",
         "serve_pi05.py", "pi05_rxmotion.py", "pi05_rtc_rxmotion.py",
         "pi05_rxmotion_3rgb.json", "serve_washcrop.py",
         "pi05_washcrop_rxmotion.py", "pi05_washcrop_rxmotion.json",
@@ -40,13 +40,105 @@ def write_deployment_metadata(checkpoint, manifest):
     write_workbench_export(checkpoint, manifest)
 
 
+def _available_memory_bytes():
+    """Return conservative available RAM in bytes across host /proc/meminfo and cgroup limits."""
+    candidates = []
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        for line in meminfo.read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                candidates.append(int(line.split()[1]) * 1024)
+                break
+    for max_path, cur_path in (
+        (Path("/sys/fs/cgroup/memory.max"), Path("/sys/fs/cgroup/memory.current")),
+        (Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"), Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")),
+    ):
+        if max_path.is_file() and cur_path.is_file():
+            raw_max = max_path.read_text().strip()
+            if raw_max.isdigit():
+                limit = int(raw_max)
+                used = int(cur_path.read_text().strip())
+                if 0 < limit < 1 << 50:
+                    candidates.append(max(0, limit - used))
+    return min(candidates) if candidates else 0
+
+
+def _calibrate_expanded_readout(
+    state,
+    state_shard,
+    loader,
+    mesh,
+    data_shard,
+    replicated,
+    rng,
+    *,
+    num_batches: int,
+    ridge_lambda: float,
+):
+    """Plan D Step 2: fit action_out_proj[:, 32:58] and bias[32:58] on frozen expert activations."""
+    import flax.nnx as nnx
+    import jax
+    import numpy as np
+    from model import fit_expanded_readout_ridge, update_expanded_readout_in_state
+    from openpi.training import sharding
+
+    t0 = time.monotonic()
+
+    def _extract_batch(cal_rng, train_state, batch):
+        model = nnx.merge(train_state.model_def, train_state.params)
+        model.eval()
+        obs, actions = batch
+        return model.calibration_features(cal_rng, obs, actions)
+
+    extract_fn = jax.jit(
+        _extract_batch,
+        in_shardings=(replicated, state_shard, data_shard),
+        out_shardings=(replicated, replicated, replicated),
+    )
+
+    loader.seek(0)
+    cal_iter = iter(loader)
+    target_batches = max(1, min(int(num_batches), len(loader._data_loader.torch_loader)))
+    feats_list = []
+    targets_list = []
+    for batch_idx in range(target_batches):
+        cal_batch = next(cal_iter)
+        cal_rng = jax.random.fold_in(rng, batch_idx)
+        with sharding.set_mesh(mesh):
+            h_b, y_b, keep_b = extract_fn(cal_rng, state, cal_batch)
+        h_np, y_np, keep_np = jax.device_get((h_b, y_b, keep_b))
+        mask = np.asarray(keep_np, dtype=bool)
+        if mask.any():
+            feats_list.append(np.asarray(h_np, dtype=np.float32)[mask])
+            targets_list.append(np.asarray(y_np, dtype=np.float32)[mask])
+    del cal_iter
+    if not feats_list:
+        raise ValueError("Expanded readout calibration collected zero valid free-suffix tokens")
+    feats = np.concatenate(feats_list, axis=0)
+    targets = np.concatenate(targets_list, axis=0)
+    w_new, b_new, stats = fit_expanded_readout_ridge(feats, targets, ridge_lambda=ridge_lambda)
+    with sharding.set_mesh(mesh):
+        state = update_expanded_readout_in_state(
+            state,
+            jax.device_put(w_new, replicated),
+            jax.device_put(b_new, replicated),
+            state_sharding=state_shard,
+        )
+    jax.block_until_ready(state)
+    stats["batches"] = int(target_batches)
+    stats["elapsed_seconds"] = round(time.monotonic() - t0, 2)
+    return state, stats
+
+
 def run(settings, resume):
+    import hashlib
     import jax
     import numpy as np
     from checkpoint_io import initialize_checkpoint_dir, save_state, restore_state
     from bbox import LEGACY_QUERY_IDS, encode_bbox_queries, load_bbox_targets
     from config import DEFAULT_BBOX_LOSS_WEIGHT, PI05_CONTRACT_VERSION, STATE_CLIP_RANGE, build
     from dataset import install_loader
+    from model import EXPANDED_READOUT_RIDGE_LAMBDA, PROJECTION_INIT_CONTRACT
     from openpi.training import data_loader, sharding
     from epoch_schedule import epoch_at, data_cursor
     from prepare import CAMERAS, FIELDS
@@ -61,38 +153,84 @@ def run(settings, resume):
     point_weight = settings.get("affordance_loss_weight", 0.0)
     if not math.isfinite(point_weight) or point_weight < 0 or (point_weight and not annotations):
         raise ValueError("Affordance weight must be finite and non-negative and requires annotations")
-    settings["affordance_loss_weight"] = point_weight
-    weight = settings.get("bbox_loss_weight")
-    weight = (DEFAULT_BBOX_LOSS_WEIGHT if (annotations and not point_weight) else 0.0) if weight is None else weight
-    if not math.isfinite(weight) or weight < 0 or (weight > 0 and not annotations):
+    raw_weight = settings.get("bbox_loss_weight")
+    if raw_weight is not None and (not math.isfinite(raw_weight) or raw_weight < 0 or (raw_weight > 0 and not annotations)):
         raise ValueError("BBox weight must be finite and non-negative; positive weight requires annotations")
-    settings["bbox_loss_weight"] = weight
-    aux_active = bool(weight or point_weight)
-    if settings.get("bbox_spatial_augmentation") is None:
-        settings["bbox_spatial_augmentation"] = aux_active
-    else:
-        settings["bbox_spatial_augmentation"] = bool(settings["bbox_spatial_augmentation"])
     normalization = settings.get("normalization", "q01q99")
     if normalization not in ("q01q99", "minmax"):
         raise ValueError(f"Unsupported normalization: {normalization}")
     settings["normalization"] = normalization
     bbox_targets = bbox_summary = None
-    if weight or point_weight:
+    need_annotations = bool(annotations) and (raw_weight is None or raw_weight > 0 or point_weight > 0)
+    if need_annotations:
         bbox_targets, bbox_summary = load_bbox_targets(settings["dataset"], annotations)
+        coord_counts = bbox_summary["query_coord_counts"]
+        if raw_weight is None:
+            if point_weight > 0:
+                weight = 0.0
+            elif 4 in coord_counts:
+                weight = DEFAULT_BBOX_LOSS_WEIGHT
+            elif 2 in coord_counts:
+                weight = 0.0
+                point_weight = DEFAULT_BBOX_LOSS_WEIGHT
+            else:
+                weight = 0.0
+        else:
+            weight = raw_weight
+    else:
+        weight = 0.0 if raw_weight is None else raw_weight
+    settings["bbox_loss_weight"] = weight
+    settings["affordance_loss_weight"] = point_weight
+    aux_active = bool(weight or point_weight)
+    if not aux_active:
+        bbox_targets = bbox_summary = None
+    if settings.get("bbox_spatial_augmentation") is None:
+        settings["bbox_spatial_augmentation"] = aux_active
+    else:
+        settings["bbox_spatial_augmentation"] = bool(settings["bbox_spatial_augmentation"])
+    if aux_active:
         settings["bbox_annotation_sha256"] = bbox_summary["sha256"]
         settings["bbox_query_token_ids"] = encode_bbox_queries(
             bbox_summary["version"], queries=bbox_summary.get("queries")
         )
         settings["bbox_query_coord_counts"] = bbox_summary["query_coord_counts"]
         settings["bbox_camera"] = bbox_summary["camera"]
-        if point_weight and 2 not in settings["bbox_query_coord_counts"]:
+        if weight > 0 and 4 not in settings["bbox_query_coord_counts"]:
+            raise ValueError("BBox supervision requires box (4-coord) annotations")
+        if point_weight > 0 and 2 not in settings["bbox_query_coord_counts"]:
             raise ValueError("Affordance supervision requires point annotations")
+        labeled_by_obj = bbox_summary.get("labeled_anchors_by_object", {})
+        objects = bbox_summary.get("objects", [])
+        if weight > 0 and not any(
+            labeled_by_obj.get(obj, 0) > 0
+            for obj, n in zip(objects, settings["bbox_query_coord_counts"], strict=True)
+            if n == 4
+        ):
+            raise ValueError("BBox supervision has zero labeled box anchors in training split")
+        if point_weight > 0 and not any(
+            labeled_by_obj.get(obj, 0) > 0
+            for obj, n in zip(objects, settings["bbox_query_coord_counts"], strict=True)
+            if n == 2
+        ):
+            raise ValueError("Affordance supervision has zero labeled point anchors in training split")
         print("BBOX_LABELS " + json.dumps(bbox_summary), flush=True)
+    calibrate_readout = bool(settings.get("calibrate_expanded_readout", True))
+    calibration_batches = int(settings.get("calibration_batches", 4))
+    calibration_ridge = float(settings.get("calibration_ridge", EXPANDED_READOUT_RIDGE_LAMBDA))
+    if calibration_batches < 1 or not math.isfinite(calibration_ridge) or calibration_ridge <= 0:
+        raise ValueError("calibration_batches must be >= 1 and calibration_ridge must be positive finite")
+    settings["calibrate_expanded_readout"] = calibrate_readout
+    settings["calibration_batches"] = calibration_batches
+    settings["calibration_ridge"] = calibration_ridge
+    stats_path = Path(settings["dataset"]) / "stats.json"
+    if stats_path.is_file():
+        settings["dataset_stats_sha256"] = hashlib.sha256(stats_path.read_bytes()).hexdigest()
     settings.setdefault("checkpoint_interval_epochs", DEFAULT_CHECKPOINT_INTERVAL_EPOCHS)
     plan = training_plan(settings["dataset"], settings["batch_size"], settings.get("epochs", 10),
                          resume_completed_epochs=settings.get("resume_completed_epochs", 0),
                          resume_completed_updates=settings.get("resume_completed_updates", 0),
                          checkpoint_interval_epochs=settings["checkpoint_interval_epochs"])
+    settings["training_anchors"] = plan["training_anchors"]
     settings.setdefault("steps_per_epoch", plan["steps_per_epoch"])
     if settings.get("steps") is None:
         settings["steps"] = plan["steps"]
@@ -122,6 +260,19 @@ def run(settings, resume):
     )
     if settings.get("resume_completed_updates", 0) and not resuming:
         raise FileNotFoundError("Migration requires the saved full optimizer/EMA checkpoint")
+    if resume and not resuming:
+        has_local_manifest = (config.checkpoint_dir / "training_manifest.json").is_file()
+        archive_latest = (
+            Path(settings["archive"]) / "latest_checkpoint.json"
+            if settings.get("archive")
+            else None
+        )
+        has_archive = bool(archive_latest and archive_latest.is_file())
+        if has_local_manifest or has_archive:
+            raise FileNotFoundError(
+                "Refusing silent restart from step 0 with --resume because prior run/archive metadata exists "
+                "but no local checkpoint was found; stage the archived checkpoint before resuming"
+            )
     if resuming:
         saved = config.checkpoint_dir / str(manager.latest_step()) / "training_manifest.json"
         if not saved.exists():
@@ -134,9 +285,32 @@ def run(settings, resume):
                 ("bbox_annotation_sha256", None),
                 ("bbox_spatial_augmentation", False),
                 ("normalization", "q01q99"),
+                ("seed", 42),
             ):
                 if previous.get(field, default) != settings.get(field, default):
                     raise ValueError(f"Resume requires the original training settings: {field}")
+            if (
+                previous.get("dataset_stats_sha256") is not None
+                and settings.get("dataset_stats_sha256") is not None
+                and previous["dataset_stats_sha256"] != settings["dataset_stats_sha256"]
+            ):
+                raise ValueError("Resume requires matching dataset stats.json SHA256")
+            if (
+                previous.get("training_anchors") is not None
+                and previous["training_anchors"] != settings["training_anchors"]
+            ):
+                raise ValueError(
+                    f"Resume requires matching training_anchors ({previous['training_anchors']} != {settings['training_anchors']})"
+                )
+            if (
+                not settings.get("resume_completed_updates", 0)
+                and previous.get("batch_size") is not None
+                and previous["batch_size"] != settings["batch_size"]
+            ):
+                raise ValueError(
+                    f"Ordinary --resume cannot change batch_size ({previous['batch_size']} -> {settings['batch_size']}); "
+                    "use explicit migration flags (--resume-completed-epochs/--resume-completed-updates)"
+                )
             if weight or point_weight:
                 previous_queries = previous.get("bbox_query_token_ids", LEGACY_QUERY_IDS)
                 if tuple(tuple(query) for query in previous_queries) != settings["bbox_query_token_ids"]:
@@ -150,6 +324,7 @@ def run(settings, resume):
         "version": 1,
         "contract_version": PI05_CONTRACT_VERSION,
         "state_clip_range": list(STATE_CLIP_RANGE),
+        "projection_init": PROJECTION_INIT_CONTRACT if calibrate_readout else "plan_d_channel_ortho_uncalibrated_v1",
         "settings": settings,
         "model": dataclasses.asdict(config.model),
         "fields": FIELDS,
@@ -157,7 +332,7 @@ def run(settings, resume):
         "normalization": normalization,
         "finetune": "full_model",
         "loss": "sum(valid non-RTC-prefix squared errors)/(valid actions*58)",
-        "tail": "repeat last action, exclude padded targets",
+        "tail": "repeat last action, mask invalid suffix attention and padded targets",
         "optimizer": dataclasses.asdict(config.optimizer),
         "lr_schedule": dataclasses.asdict(config.lr_schedule),
         "ema_decay": config.ema_decay,
@@ -175,11 +350,7 @@ def run(settings, resume):
     actual_steps = len(loader._data_loader.torch_loader)
     if actual_steps != plan["steps_per_epoch"]:
         raise ValueError(f"Loader length {actual_steps} != planned {plan['steps_per_epoch']}")
-    if resuming:
-        loader.seek(data_cursor(settings, manager.latest_step(), plan["steps_per_epoch"]))
-    iterator = iter(loader)
-    batch = next(iterator)
-    train_rng, init_rng = jax.random.split(jax.random.key(config.seed))
+    train_rng, init_rng, cal_rng = jax.random.split(jax.random.key(config.seed), 3)
     print(
         "INITIALIZING_FULL_MODEL "
         + json.dumps({"devices": [str(d) for d in jax.devices()], "batch": config.batch_size}),
@@ -190,9 +361,24 @@ def run(settings, resume):
         state = restore_state(manager, state, loader, state_shard)
         if int(state.step) < settings.get("resume_completed_updates", 0):
             raise ValueError("Restored optimizer step predates the migration checkpoint")
+    elif calibrate_readout:
+        state, cal_stats = _calibrate_expanded_readout(
+            state,
+            state_shard,
+            loader,
+            mesh,
+            data_shard,
+            replicated,
+            cal_rng,
+            num_batches=calibration_batches,
+            ridge_lambda=calibration_ridge,
+        )
+        manifest["projection_calibration"] = cal_stats
+        (config.checkpoint_dir / "training_manifest.json").write_text(json.dumps(manifest, indent=2))
+        print("PROJECTION_CALIBRATION " + json.dumps(cal_stats), flush=True)
     jax.block_until_ready(state)
-    # Initialization has a different large executable from the train step.
-    # Release its caches before allocating the gradient/update workspace.
+    # Initialization/calibration have different large executables from the train step.
+    # Release their caches before allocating the gradient/update workspace.
     import gc
 
     gc.collect()
@@ -202,6 +388,12 @@ def run(settings, resume):
         "INITIALIZED_MEMORY " + json.dumps({str(d): d.memory_stats() for d in jax.devices()}),
         flush=True,
     )
+    if resuming:
+        loader.seek(data_cursor(settings, manager.latest_step(), plan["steps_per_epoch"]))
+    else:
+        loader.seek(0)
+    iterator = iter(loader)
+    batch = next(iterator)
     step_fn = jax.jit(
         functools.partial(vendor.train_step, config),
         in_shardings=(replicated, state_shard, data_shard),
@@ -240,7 +432,7 @@ def run(settings, resume):
             or (step == 1 and settings.get("save_first_update", False))
             or step == config.num_train_steps
         ):
-            # Wait for enough host RAM before staging a full optimizer state.
+            # Wait for enough container/host RAM before staging a full optimizer state.
             if minimum_checkpoint_ram:
                 import ctypes
                 import gc
@@ -249,16 +441,12 @@ def run(settings, resume):
                 ctypes.CDLL(None).malloc_trim(0)
                 deadline = time.monotonic() + checkpoint_ram_wait
                 while True:
-                    available = next(
-                        int(line.split()[1]) * 1024
-                        for line in Path("/proc/meminfo").read_text().splitlines()
-                        if line.startswith("MemAvailable:")
-                    )
+                    available = _available_memory_bytes()
                     if available >= minimum_checkpoint_ram * 2**30:
                         break
                     if time.monotonic() >= deadline:
                         raise RuntimeError(
-                            f"Checkpoint {step}: host memory {available / 2**30:.1f} GiB, "
+                            f"Checkpoint {step}: available memory {available / 2**30:.1f} GiB, "
                             f"requires {minimum_checkpoint_ram:g} GiB available"
                         )
                     print(
@@ -292,14 +480,36 @@ def run(settings, resume):
     manager.wait_until_finished()
     if settings.get("save_checkpoint", True):
         # A restart after committing the final state but before writing the
-        # export metadata must still publish a complete deployment package.
-        write_deployment_metadata(config.checkpoint_dir / str(int(state.step)), manifest)
+        # export metadata or archiving must still publish a complete deployment package.
+        final_step = int(state.step)
+        final_dir = config.checkpoint_dir / str(final_step)
+        write_deployment_metadata(final_dir, manifest)
+        if settings.get("archive"):
+            archive_root = Path(settings["archive"])
+            final_marker = archive_root / "checkpoints" / str(final_step) / "archive_complete.json"
+            latest_ptr = archive_root / "latest_checkpoint.json"
+            already_archived = (
+                final_marker.is_file()
+                and latest_ptr.is_file()
+                and json.loads(latest_ptr.read_text()).get("step") == final_step
+            )
+            if not already_archived:
+                from archive import archive_checkpoint
+                archive_checkpoint(
+                    final_dir,
+                    settings["archive"],
+                    completed_step=final_step,
+                    steps_per_epoch=plan["steps_per_epoch"],
+                    resume_completed_epochs=settings.get("resume_completed_epochs", 0),
+                    resume_completed_updates=settings.get("resume_completed_updates", 0),
+                    archive_train_state=settings.get("archive_train_state", "latest"),
+                )
         marker = config.checkpoint_dir / "COMPLETE.tmp"
         marker.write_text(
             json.dumps(
                 {
-                    "step": int(state.step),
-                    "checkpoint": str(config.checkpoint_dir / str(int(state.step))),
+                    "step": final_step,
+                    "checkpoint": str(final_dir),
                     "time": time.time(),
                 }
             )
@@ -348,6 +558,12 @@ if __name__ == "__main__":
     p.add_argument("--checkpoint-ram-wait-seconds", type=float, default=600)
     p.add_argument("--keep-local-checkpoint", action=argparse.BooleanOptionalAction, default=True,
                    help="Keep the latest archived intermediate checkpoint in local storage")
+    p.add_argument("--calibrate-expanded-readout", action=argparse.BooleanOptionalAction, default=True,
+                   help="Plan D Step 2: ridge-calibrate expanded readout dims 32:58 on frozen expert features before step 1")
+    p.add_argument("--calibration-batches", type=int, default=4,
+                   help="Number of training batches used for Step-0 readout ridge calibration")
+    p.add_argument("--calibration-ridge", type=float, default=0.1,
+                   help="Ridge regularization lambda for Step-0 expanded readout calibration")
     args = vars(p.parse_args())
     resume = args.pop("resume")
     run(args, resume)
