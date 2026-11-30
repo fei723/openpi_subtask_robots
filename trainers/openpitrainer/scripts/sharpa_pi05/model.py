@@ -117,6 +117,21 @@ def isolate_bbox_attention(mask, prefix_length, block_lengths):
     return mask & ((groups[None, :] < 0) | (groups[:, None] == groups[None, :]))
 
 
+def isolate_bbox_positions(positions, prefix_length, block_lengths):
+    """Start every isolated geometry query block and the action suffix right after observation prefix."""
+    total_box = int(sum(block_lengths))
+    if not total_box:
+        return positions
+    starts = np.cumsum((0, *block_lengths[:-1]))
+    slot_offsets = np.concatenate(
+        [np.full(length, start, dtype=np.int32) for start, length in zip(starts, block_lengths, strict=True)]
+    )
+    positions = positions.at[:, prefix_length : prefix_length + total_box].add(
+        -jnp.asarray(slot_offsets)[None, :]
+    )
+    return positions.at[:, prefix_length + total_box :].add(-total_box)
+
+
 def bbox_metrics(logits, targets, coord_counts=None):
     valid = targets >= 0
     indices = jnp.maximum(targets, 0)[..., None]
@@ -238,8 +253,8 @@ class SharpaPi0(pi0.Pi0):
         positions = jnp.cumsum(inputs, axis=1) - 1
         if targets is not None:
             mask = isolate_bbox_attention(mask, prefix_length, self.bbox_block_lengths)
-            # Preserve the action RoPE positions from the bbox-free inference path.
-            positions = positions.at[:, pt.shape[1]:].add(prefix_length - pt.shape[1])
+            # Reset each isolated query block and preserve action RoPE positions from bbox-free inference.
+            positions = isolate_bbox_positions(positions, prefix_length, self.bbox_block_lengths)
         (prefix, suffix), _ = self.PaliGemma.llm(
             [pt, st],
             mask=mask,

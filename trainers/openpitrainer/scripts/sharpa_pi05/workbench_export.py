@@ -137,13 +137,11 @@ def workbench_manifest(manifest, step):
     )
     return dict(
         schema=1,
-        **({"contract_version": manifest["contract_version"]} if "contract_version" in manifest else {}),
         backend="openpi",
         checkpoint_format="openpi_orbax",
         action_format="joint_abs",
         contract=None,
         normalization=manifest["normalization"],
-        **({"state_clip_range": manifest["state_clip_range"]} if "state_clip_range" in manifest else {}),
         state_ee=False,
         horizon=horizon,
         action_horizon=horizon,
@@ -155,9 +153,7 @@ def workbench_manifest(manifest, step):
         joint_units="radians",
         cameras=["head", "left_wrist", "right_wrist"],
         camera_sources=dict(zip(("head", "left_wrist", "right_wrist"), CAMERAS)),
-        **({"visual_preprocessing": data["visual_preprocessing"]} if data.get("visual_preprocessing") else {}),
-        **({"inference_adapter": "adapter/infer.py:load_policy"} if (data.get("visual_preprocessing") or "contract_version" in manifest) else {}),
-        **({"serve_entrypoint": "adapter/serve_pi05.py"} if "contract_version" in manifest else {}),
+        **({"visual_preprocessing": data["visual_preprocessing"], "inference_adapter": "adapter/infer.py:load_policy"} if data.get("visual_preprocessing") else {}),
         trained_rtc_delay=delay,
         rtc_modes=["guided"] + (["trained"] if delay else []),
         rtc_training=dict(

@@ -135,6 +135,7 @@ def pack_source_archive(repo_root: Path, revision: str, output_tar: Path):
         "trainers/openpitrainer/scripts/sharpa_pi05/model.py",
         "trainers/openpitrainer/scripts/sharpa_pi05/serve_pi05.py",
         "trainers/openpitrainer/scripts/sharpa_pi05/pi05_rxmotion.py",
+        "trainers/openpitrainer/scripts/sharpa_pi05/pi05_rtc_rxmotion.py",
         "trainers/openpitrainer/scripts/sharpa_pi05/workbench_export.py",
     }
     with tarfile.open(tmp) as tar:

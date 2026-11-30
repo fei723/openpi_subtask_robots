@@ -53,15 +53,21 @@ python scripts/sharpa_pi05/eval_pi05.py \
 ```
 Reports per-group (`left_arm`, `left_hand`, `right_arm`, `right_hand`, `all`) MAE/RMSE, first-step jump, intra-chunk jerk, and simulated async RTC cutover continuity (`delay = 0/4/8/10`) comparing Trained RTC vs Open-Loop (and optional `--compare-guided`).
 
-### Step 4: Unified Policy Serving & RxMotion Client
+### Step 4: Unified Policy Serving & RxMotion Client (Serial OR Async Trained RTC)
 ```bash
-# Server (works for full 3-RGB AND 2-RGB WashCrop/dual-right checkpoints automatically)
-python scripts/sharpa_pi05/serve_pi05.py \
+# Server (GPU host — works for full 3-RGB AND 2-RGB WashCrop/dual-right checkpoints automatically)
+python adapter/serve_pi05.py \
   --checkpoint /path/to/checkpoints/<step> \
   --assets-root /mnt/data/zsh/ckpt/TJ_sharpa/lerobot_v002 \
   --rtc-mode trained --host 0.0.0.0 --port 8000
 
-# Robot client (full 3-RGB default; pass --config adapter/pi05_washcrop_rxmotion.json for 2-RGB)
+# Option A: Real-robot Async 30 Hz Trained RTC (Recommended — zero pause between chunks!)
+# Default 3-RGB; pass --config adapter/pi05_washcrop_rxmotion.json for 2-RGB WashCrop/dual-right.
+python adapter/pi05_rtc_rxmotion.py \
+  --host <server-ip> --port 8000 \
+  --task "<task prompt>" --execute
+
+# Option B: Real-robot Serial fallback (uses RxTianjiSharpa client_node.py + quintic boundary blend)
 python adapter/pi05_rxmotion.py \
   --host <server-ip> --port 8000 \
   --task "<task prompt>" --execute
@@ -87,11 +93,9 @@ No code changes are required to add new tasks, cameras, box/point targets, or mu
 }
 ```
 
-## 4. Robot Workstation (`RxTianjiSharpa`) Async Trained-RTC Checklist
+## 4. Compatibility Guarantees (`pi05-sharpa-v1.1`)
 
-Current workstation `RxTianjiSharpa/inference/rtc_nodes.py` still hardcodes `action_horizon == 32`, `mode == 'eef'`, and `EE62` (`62-D`) conversions. To enable full async Trained RTC on the robot for PI0.5-Sharpa v1.0 (`H=50, joint58`):
-
-1. Read `action_horizon = metadata['action_horizon']` (`50`) and `action_dim = metadata['action_dim']` (`58`) dynamically instead of hardcoding `(32, 62)`.
-2. Accept `mode == 'joint'` alongside `mode == 'eef'`, using `action_postprocess.concat_joint58` / `split_joint58` and `Joint58RTCQueue(hz=30, horizon=50, action_dim=58)` shipped in every checkpoint's `adapter/action_postprocess.py`.
-3. Pass `rtc/action_prefix` (`(D, 58)`) and `rtc/inference_delay` (`D <= 10`) into `Pi05Joint58Client` (already supported by `adapter/pi05_rxmotion.py` and `adapter/serve_pi05.py`).
-4. Keep `ChunkTransition` blending **OFF** when async Trained RTC is active (the server snaps committed prefix rows to exact targets and preserves them through post-processing); keep `ChunkTransition` / `PostprocessConfig.blend_duration_s = 0.15` **ON** only for serial fallback (`client_node.py`).
+- **Same Branch for Training, Eval, and Real-Robot Deployment**: Both the GPU policy server (`adapter/serve_pi05.py`) and both robot-side clients (`adapter/pi05_rtc_rxmotion.py` for 30 Hz async Trained RTC and `adapter/pi05_rxmotion.py` for serial fallback) live on `release/pi05-sharpa-v1` and are automatically bundled into every checkpoint's `adapter/` directory.
+- **No `RxTianjiSharpa` Core Edits Required**: `adapter/pi05_rtc_rxmotion.py` speaks the robot executor's existing ROS2 topic contract (`/tianji_arm/{left,right}/joint_state`, `/wave/{left,right}/joint_states`, `/camera/*/compressed`, `/inference/executor_enabled`, `/inference/action_chunk` 58-D `Float32MultiArray`) directly.
+- **Strict `workbench.json` Schema Parity**: Top-level `workbench.json` keys stay identical to upstream `YiPan-ECLab/OpenpiTrainer`; v1.0 contract metadata (`contract_version`, `state_clip_range`) lives in `training_manifest.json` and WebSocket metadata.
+- **Tokenizer Consistency**: Always serve `v1.x` checkpoints using this repository's `vendor/openpi` (which clips discretized state tokens to `[-1, 1]`). Do not mix `v1.x` checkpoints with unpatched legacy OpenPI runtimes.

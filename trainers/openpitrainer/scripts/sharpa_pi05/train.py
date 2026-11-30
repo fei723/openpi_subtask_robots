@@ -31,9 +31,10 @@ def write_deployment_metadata(checkpoint, manifest):
     for name in (
         "action_postprocess.py", "bbox.py", "config.py", "model.py", "prepare.py",
         "dataset.py", "infer.py", "epoch_schedule.py", "visual_preprocessing.py",
-        "serve_pi05.py", "pi05_rxmotion.py", "pi05_rxmotion_3rgb.json",
-        "serve_washcrop.py", "pi05_washcrop_rxmotion.py",
-        "pi05_washcrop_rxmotion.json", "pi05_task4_rightcrop_rxmotion.py",
+        "serve_pi05.py", "pi05_rxmotion.py", "pi05_rtc_rxmotion.py",
+        "pi05_rxmotion_3rgb.json", "serve_washcrop.py",
+        "pi05_washcrop_rxmotion.py", "pi05_washcrop_rxmotion.json",
+        "pi05_task4_rightcrop_rxmotion.py",
     ):
         shutil.copy2(Path(__file__).with_name(name), adapter / name)
     write_workbench_export(checkpoint, manifest)

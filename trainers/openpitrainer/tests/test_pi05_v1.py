@@ -651,17 +651,165 @@ def test_v1_bundled_adapter_is_self_contained(tmp_path):
     write_deployment_metadata(cp, manifest)
     validate_workbench_export(cp, 2)
     wb = json.loads((cp / "workbench.json").read_text())
-    assert wb["contract_version"] == PI05_CONTRACT_VERSION
-    assert wb["state_clip_range"] == [-1.0, 1.0]
-    assert wb["serve_entrypoint"] == "adapter/serve_pi05.py"
+    saved_manifest = json.loads((cp / "training_manifest.json").read_text())
+    assert saved_manifest["contract_version"] == PI05_CONTRACT_VERSION
+    assert saved_manifest["state_clip_range"] == [-1.0, 1.0]
+    # Keep workbench.json strictly Panyi-schema compatible (no unknown top-level keys).
+    assert "contract_version" not in wb and "state_clip_range" not in wb and "serve_entrypoint" not in wb
     assert (cp / "adapter/pi05_rxmotion_3rgb.json").is_file()
+    assert (cp / "adapter/pi05_rtc_rxmotion.py").is_file()
     subprocess.run(
         [
             sys.executable,
             "-c",
-            "import action_postprocess, serve_pi05, pi05_rxmotion, infer; "
+            "import action_postprocess, serve_pi05, pi05_rxmotion, pi05_rtc_rxmotion, infer; "
             "assert serve_pi05.PI05_CONTRACT_VERSION == 'pi05_sharpa_v1.0'",
         ],
         cwd=cp / "adapter",
         check=True,
     )
+
+
+def test_isolate_bbox_positions_resets_every_slot_and_preserves_actions():
+    from model import isolate_bbox_positions
+
+    # Batch of 2 with different valid observation prefix lengths (sample 0: 3 valid, sample 1: 5 valid).
+    prefix_mask = jnp.array([[1, 1, 1, 0, 0], [1, 1, 1, 1, 1]], dtype=jnp.bool_)
+    block_lengths = (4, 6, 3)
+    total_box = sum(block_lengths)
+    suffix_len = 5
+    full_mask = jnp.concatenate(
+        [prefix_mask, jnp.ones((2, total_box + suffix_len), dtype=jnp.bool_)], axis=1
+    )
+    raw_pos = jnp.cumsum(full_mask, axis=1) - 1
+    pos = isolate_bbox_positions(raw_pos, prefix_length=5, block_lengths=block_lengths)
+
+    # Every isolated query block starts right after each sample's real observation count (3 and 5).
+    np.testing.assert_array_equal(pos[0, 5:9], [3, 4, 5, 6])
+    np.testing.assert_array_equal(pos[0, 9:15], [3, 4, 5, 6, 7, 8])
+    np.testing.assert_array_equal(pos[0, 15:18], [3, 4, 5])
+    np.testing.assert_array_equal(pos[1, 9:15], [5, 6, 7, 8, 9, 10])
+    np.testing.assert_array_equal(pos[1, 15:18], [5, 6, 7])
+
+    # Action suffix RoPE positions match bbox-free inference exactly.
+    no_box_mask = jnp.concatenate([prefix_mask, jnp.ones((2, suffix_len), dtype=jnp.bool_)], axis=1)
+    expected_action_pos = (jnp.cumsum(no_box_mask, axis=1) - 1)[:, 5:]
+    np.testing.assert_array_equal(pos[:, 5 + total_box :], expected_action_pos)
+
+
+def test_small_dataset_warmup_scales_proportionally_and_preserves_large_default(tmp_path):
+    from config import build
+
+    ds = tmp_path / "data"
+    ds.mkdir()
+    raw = {
+        k: dict(
+            mean=np.zeros(58).tolist(),
+            std=np.ones(58).tolist(),
+            q01=np.full(58, -1.0).tolist(),
+            q99=np.full(58, 1.0).tolist(),
+        )
+        for k in ("state", "actions")
+    }
+    (ds / "stats.json").write_text(json.dumps(raw))
+    expected = {1: 0, 2: 1, 100: 10, 3000: 300, 16270: 1000}
+    for total_steps, want_warmup in expected.items():
+        cfg = build(
+            dict(
+                dataset=str(ds),
+                output=str(tmp_path / f"run_{total_steps}"),
+                pretrained="/unused/base",
+                batch_size=2,
+                steps=total_steps,
+                save_freq=1,
+                fsdp_devices=1,
+                workers=0,
+            )
+        )
+        assert cfg.lr_schedule.warmup_steps == want_warmup
+        sched = cfg.lr_schedule.create()
+        assert np.isfinite(float(sched(0)))
+        assert np.isfinite(float(sched(total_steps)))
+
+
+def test_async_joint58_rtc_controller_full_cycle_and_starvation_recovery():
+    from pi05_rtc_rxmotion import AsyncJoint58RTCController
+
+    class FakeServer:
+        def infer(self, inputs):
+            chunk = np.zeros((50, 58), dtype=np.float32) + 0.2
+            if "action_prefix" in inputs and inputs.get("prefix_length", 0) > 0:
+                n = int(inputs["prefix_length"])
+                chunk[:n] = inputs["action_prefix"][:n]
+                chunk[n:] = inputs["action_prefix"][n - 1] + 0.005
+            return {"actions": chunk}
+
+    manifest = {
+        "contract_version": PI05_CONTRACT_VERSION,
+        "normalization": "q01q99",
+        "model": {"action_horizon": 50, "action_dim": 58, "train_time_rtc_max_delay": 10},
+        "dataset": {"fps": 30, "tasks": ["Attach tip"], "visual_preprocessing": {}},
+    }
+    server = Pi05SharpaPolicy(FakeServer(), manifest, rtc_mode="trained")
+    cfg_3rgb = json.loads(
+        (Path(__file__).resolve().parents[1] / "scripts/sharpa_pi05/pi05_rxmotion_3rgb.json").read_text()
+    )
+    client = Pi05Joint58Client(cfg_3rgb, mode="joint")
+    ctrl = AsyncJoint58RTCController(
+        client, fps=30.0, queue_threshold=20, initial_latency_budget_s=0.12, starvation_grace_s=0.3
+    )
+    ctrl.validate_metadata(server.metadata)
+
+    # Reject server in rtc_mode='off'
+    off_server = Pi05SharpaPolicy(FakeServer(), manifest, rtc_mode="off")
+    with pytest.raises(ValueError, match="Async RTC client requires"):
+        ctrl.validate_metadata(off_server.metadata)
+    ctrl.validate_metadata(server.metadata)
+
+    imgs = {c: np.zeros((32, 32, 3), dtype=np.uint8) for c in CAMERAS}
+
+    def snap(ts_ns):
+        return {
+            "time_ns": ts_ns,
+            "left_arm": np.zeros(7, np.float32),
+            "left_hand": np.zeros(22, np.float32),
+            "right_arm": np.zeros(7, np.float32),
+            "right_hand": np.zeros(22, np.float32),
+            **imgs,
+        }
+
+    t0 = 10_000_000_000
+    period_ns = round(1e9 / 30.0)
+    assert ctrl.should_refill(t0, pending=False)
+    req0 = ctrl.prepare_request(snap(t0), "Attach tip", t0)
+    assert req0["delay"] == 0
+    resp0 = server.infer(req0["observation"])
+    info0 = ctrl.accept_response(resp0, req0, now_ns=t0 + 100_000_000, request_s=0.10)
+    assert info0["accepted"] is True and info0["remaining_actions"] > 20
+
+    # Advance 32 ticks (~30Hz) so remaining drops below queue_threshold=20
+    t_mid = t0 + 32 * period_ns
+    cmd_mid, st_mid = ctrl.next_command(t_mid, now_mono=1.0)
+    assert cmd_mid is not None and not st_mid["holding"] and st_mid["fault"] is None
+    assert ctrl.should_refill(t_mid, pending=False)
+
+    # Conditioned continuation with committed prefix
+    req1 = ctrl.prepare_request(snap(t_mid), "Attach tip", t_mid + 10_000_000)
+    assert req1 is not None and 1 <= req1["delay"] <= 10
+    resp1 = server.infer(req1["observation"])
+
+    # Mutating committed prefix must be rejected strictly
+    bad_resp = {"actions": resp1["actions"].copy()}
+    bad_resp["actions"][0, 0] += 0.05
+    with pytest.raises(ValueError, match="modified committed joint targets"):
+        ctrl.accept_response(bad_resp, req1, now_ns=t_mid + 90_000_000, request_s=0.08)
+
+    info1 = ctrl.accept_response(resp1, req1, now_ns=t_mid + 90_000_000, request_s=0.08)
+    assert info1["accepted"] is True and info1["remaining_actions"] > 30
+
+    # Starvation recovery: advance past trajectory end -> holds last action then times out past grace
+    t_starve = t_mid + 60 * period_ns
+    cmd_hold, st_hold = ctrl.next_command(t_starve, now_mono=10.0)
+    assert cmd_hold is not None and st_hold["holding"] is True and ctrl.underflows == 1
+    cmd_timeout, st_timeout = ctrl.next_command(t_starve + period_ns, now_mono=10.5)
+    assert cmd_timeout is None and st_timeout["fault"] is not None

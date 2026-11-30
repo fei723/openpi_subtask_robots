@@ -129,7 +129,11 @@ def build(settings, resume=False, checkpoint=None):
         seed=settings.get("seed", 42),
         fsdp_devices=settings.get("fsdp_devices", 2),
         lr_schedule=EpochCosineDecaySchedule(
-            warmup_steps=min(1000, (settings.get("lr_decay_steps") or settings["steps"]) - 1),
+            warmup_steps=min(
+                1000,
+                max(1, int((settings.get("lr_decay_steps") or settings["steps"]) * 0.1)),
+                max(0, (settings.get("lr_decay_steps") or settings["steps"]) - 1),
+            ),
             peak_lr=2.5e-5, decay_steps=settings.get("lr_decay_steps") or settings["steps"], decay_lr=2.5e-6,
             steps_per_epoch=settings.get("steps_per_epoch", 1),
             lr_steps_per_epoch=settings.get("lr_steps_per_epoch") or settings.get("steps_per_epoch", 1),
