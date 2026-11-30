@@ -229,7 +229,13 @@ def test_minmax_normalization_export_and_checkpoint_reload(tmp_path):
 
 
 def test_dlc_worker_video_staging_and_backend_fallback(tmp_path):
-    from dlc_worker import resolve_video_backend, stage_videos_to_shm
+    import pytest
+    from dlc_worker import (
+        available_memory_bytes,
+        resolve_video_backend,
+        stage_videos_to_shm,
+        verify_final_archive,
+    )
 
     # Two distinct sources sharing identical chunk-000/file-000.mp4 basenames
     src_a = tmp_path / "src_a/chunk-000/file-000.mp4"
@@ -257,12 +263,29 @@ def test_dlc_worker_video_staging_and_backend_fallback(tmp_path):
     (ds / "metadata.json").write_text(json.dumps(meta))
 
     # Insufficient shm reserve must skip cleanly and preserve original paths
-    skipped = stage_videos_to_shm(ds, tmp_path / "shm/videos", reserve_gib=1e9)
-    assert skipped["status"] == "skipped_insufficient_shm"
+    skipped_shm = stage_videos_to_shm(ds, tmp_path / "shm/videos", reserve_gib=1e9)
+    assert skipped_shm["status"] == "skipped_insufficient_shm"
     assert json.loads((ds / "metadata.json").read_text())["episodes"][0]["videos"]["head_color"]["path"] == str(src_a)
 
-    # Sufficient headroom stages enabled cameras only, without basename collision
-    staged = stage_videos_to_shm(ds, tmp_path / "shm/videos", reserve_gib=0.0)
+    # Insufficient RAM headroom must also skip cleanly without mutating metadata
+    skipped_ram = stage_videos_to_shm(
+        ds,
+        tmp_path / "shm/videos",
+        reserve_gib=0.0,
+        ram_reserve_gib=100.0,
+        available_ram_bytes=50 * 2**30,
+    )
+    assert skipped_ram["status"] == "skipped_insufficient_ram"
+    assert json.loads((ds / "metadata.json").read_text())["episodes"][0]["videos"]["head_color"]["path"] == str(src_a)
+
+    # Sufficient shm + RAM headroom stages enabled cameras only, without basename collision
+    staged = stage_videos_to_shm(
+        ds,
+        tmp_path / "shm/videos",
+        reserve_gib=0.0,
+        ram_reserve_gib=1.0,
+        available_ram_bytes=10 * 2**30,
+    )
     assert staged["status"] == "staged_to_shm"
     assert staged["staged_video_files"] == 2
     updated = json.loads((ds / "metadata.json").read_text())["episodes"][0]["videos"]
@@ -277,3 +300,136 @@ def test_dlc_worker_video_staging_and_backend_fallback(tmp_path):
     assert resolve_video_backend("pyav", ds) == ("pyav", None)
     backend, reason = resolve_video_backend("auto", ds)
     assert backend == "pyav" and reason is not None
+
+    # Available RAM probe returns a positive integer on Linux
+    avail = available_memory_bytes()
+    assert avail is None or avail > 0
+
+    # Final archive verification supports arbitrary epoch counts and float tolerances
+    verify_final_archive({"step": 500, "epoch": 5.0}, {"steps": 500, "epochs": 5})
+    verify_final_archive({"step": 17090, "epoch": 9.9999999}, {"steps": 17090, "epochs": 10})
+    with pytest.raises(ValueError, match="Final archive mismatch"):
+        verify_final_archive({"step": 499, "epoch": 5.0}, {"steps": 500, "epochs": 5})
+    with pytest.raises(ValueError, match="Final archive mismatch"):
+        verify_final_archive({"step": 500, "epoch": 4.8}, {"steps": 500, "epochs": 5})
+
+
+def test_dlc_launch_plan_and_job_builder(tmp_path):
+    from dlc_launch import (
+        build_create_job,
+        build_local_script,
+        build_plan,
+        inspect_dataset_videos,
+        validate_offline,
+    )
+
+    # Minimal valid prepared dataset
+    ds = tmp_path / "prepared"
+    ds.mkdir()
+    v1 = tmp_path / "v1.mp4"
+    v2 = tmp_path / "v2.mp4"
+    v3 = tmp_path / "v3.mp4"
+    for p in (v1, v2, v3):
+        p.write_bytes(b"0" * 1024)
+
+    n = 128
+    np.save(ds / "state.npy", np.zeros((n, 58), dtype=np.float32))
+    np.save(ds / "actions.npy", np.zeros((n, 58), dtype=np.float32))
+    np.save(ds / "timestamp.npy", np.arange(n, dtype=np.float64) / 30.0)
+    np.save(ds / "episode.npy", np.zeros(n, dtype=np.int32))
+    np.save(ds / "task.npy", np.zeros(n, dtype=np.int32))
+    np.save(ds / "anchors.npy", np.arange(n, dtype=np.int64))
+    np.save(ds / "target_end.npy", np.full(n, n, dtype=np.int64))
+    meta = {
+        "version": 1,
+        "frames": n,
+        "anchors": n,
+        "action_dim": 58,
+        "action_mode": "absolute_joint",
+        "fields": [list(x) for x in FIELDS],
+        "cameras": list(CAMERAS),
+        "sources": ["/mnt/data/zsh/data/TJ_sharpa/dummy"],
+        "tasks": ["dummy task"],
+        "visual_preprocessing": {},
+        "episodes": [
+            {
+                "start": 0,
+                "end": n,
+                "fps": 30.0,
+                "videos": {
+                    "head_color": {"path": str(v1), "offset": 0.0},
+                    "left_wrist_color": {"path": str(v2), "offset": 0.0},
+                    "right_wrist_color": {"path": str(v3), "offset": 0.0},
+                },
+            }
+        ],
+    }
+    (ds / "metadata.json").write_text(json.dumps(meta))
+    stats = {
+        k: {
+            "mean": np.zeros(58).tolist(),
+            "std": np.ones(58).tolist(),
+            "q01": np.full(58, -1.0).tolist(),
+            "q99": np.full(58, 1.0).tolist(),
+            "min": np.full(58, -1.5).tolist(),
+            "max": np.full(58, 1.5).tolist(),
+        }
+        for k in ("state", "actions")
+    }
+    (ds / "stats.json").write_text(json.dumps(stats))
+
+    pretrained = tmp_path / "pi05_base"
+    (pretrained / "params").mkdir(parents=True)
+    (pretrained / "params/_METADATA").write_text("{}")
+    tokenizer = tmp_path / "paligemma_tokenizer.model"
+    tokenizer.write_bytes(b"tok")
+
+    audit = inspect_dataset_videos(ds, shared_memory_gib=128, host_memory_gib=256)
+    assert audit["enabled_video_files"] == 3
+    assert audit["will_stage_to_shm"] is True
+    assert audit["uses_oss1"] is False
+
+    plan = build_plan(
+        run_id="t03-test-261130-r1",
+        run_root=tmp_path / "runs/t03-test-261130-r1",
+        prepared_data=ds,
+        gpus=4,
+        batch_size=64,
+        epochs=5,
+        normalization="minmax",
+        workers=12,
+        video_backend="auto",
+        pretrained=str(pretrained),
+        tokenizer=str(tokenizer),
+        code_revision="deadbeef",
+        code_branch="feat/test",
+    )
+    assert plan["steps_per_epoch"] == 2
+    assert plan["steps"] == 10
+    assert plan["normalization"] == "minmax"
+    assert plan["workers"] == 12
+    assert plan["video_backend"] == "auto"
+    assert plan["stage_videos_to_shm"] is True
+    assert plan["bbox_spatial_augmentation"] is False
+
+    cfg = validate_offline(plan, ds, tmp_path / "cfg_check")
+    assert cfg.policy_metadata["normalization"] == "minmax"
+    assert cfg.batch_size == 64 and cfg.fsdp_devices == 4
+
+    job = build_create_job(plan, mount_oss1=False)
+    assert len(job["DataSources"]) == 1
+    assert job["JobSpecs"][0]["ResourceConfig"] == {
+        "GPU": "4",
+        "CPU": "32",
+        "Memory": "256Gi",
+        "SharedMemory": "128Gi",
+    }
+    assert "OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1" in job["UserCommand"]
+
+    job_oss1 = build_create_job(plan, mount_oss1=True)
+    assert len(job_oss1["DataSources"]) == 2
+    assert job_oss1["DataSources"][1]["MountPath"] == "/mnt/data1"
+
+    local_sh = build_local_script(plan, repo_root=tmp_path / "repo")
+    assert "CUDA_VISIBLE_DEVICES=0,1,2,3" in local_sh
+    assert "dlc_worker.py --plan" in local_sh
