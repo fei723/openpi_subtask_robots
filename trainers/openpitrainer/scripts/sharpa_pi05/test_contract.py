@@ -75,8 +75,8 @@ class ContractTests(unittest.TestCase):
         np.testing.assert_array_equal(out["action_out_proj"]["kernel"][:, :32], w_out)
         np.testing.assert_array_equal(out["action_out_proj"]["kernel"][:, 32:], 0)
         np.testing.assert_array_equal(out["action_out_proj"]["bias"][32:], 0)
-        # Plan D Step 1: expanded input rows match pretrained norm, stay inside top-256 active channels,
-        # and are strictly orthogonal to pretrained dims 0:32 and to each other.
+        # Default ortho_zero_out: expanded input rows match pretrained norm, stay inside top-256 active channels,
+        # are strictly orthogonal to pretrained dims 0:32 and to each other, and keep output/bias 32:58 at exact 0.
         in_new = out["action_in_proj"]["kernel"][32:]
         expected_norm = float(np.mean(np.linalg.norm(w_in, axis=1)))
         np.testing.assert_allclose(np.linalg.norm(in_new, axis=1), expected_norm, rtol=1e-5)
@@ -85,6 +85,25 @@ class ContractTests(unittest.TestCase):
         self.assertLess(float(np.max(np.abs(in_new @ w_out))), 1e-4)
         gram = (in_new / expected_norm) @ (in_new / expected_norm).T
         np.testing.assert_allclose(gram, np.eye(26), atol=1e-5)
+        # Explicit legacy zero mode keeps both expanded input and output rows at exact 0.
+        out_zero = expand_projection_weights(old, ref, mode="zero")
+        np.testing.assert_array_equal(out_zero["action_in_proj"]["kernel"][:32], w_in)
+        np.testing.assert_array_equal(out_zero["action_in_proj"]["kernel"][32:], 0.0)
+        np.testing.assert_array_equal(out_zero["action_out_proj"]["kernel"][:, 32:], 0.0)
+        np.testing.assert_array_equal(out_zero["action_out_proj"]["bias"][32:], 0.0)
+        # Already-58-D checkpoints pass through untouched under any mode.
+        w_in_58 = rng.standard_normal((58, 1024)).astype(np.float32) * 0.2
+        w_out_58 = rng.standard_normal((1024, 58)).astype(np.float32) * 0.02
+        b_58 = rng.standard_normal((58,)).astype(np.float32) * 0.1
+        old_58 = {
+            "action_in_proj": {"kernel": w_in_58},
+            "action_out_proj": {"kernel": w_out_58, "bias": b_58},
+            "PaliGemma": {"test": np.ones((2, 2), np.float32)},
+        }
+        out_58 = expand_projection_weights(old_58, ref, mode="ortho_zero_out")
+        np.testing.assert_array_equal(out_58["action_in_proj"]["kernel"], w_in_58)
+        np.testing.assert_array_equal(out_58["action_out_proj"]["kernel"], w_out_58)
+        np.testing.assert_array_equal(out_58["action_out_proj"]["bias"], b_58)
         self.assertIs(out["PaliGemma"]["test"], old["PaliGemma"]["test"])
         ref["PaliGemma"]["test"] = jax.ShapeDtypeStruct((2, 3), jnp.float32)
         with self.assertRaises(ValueError):

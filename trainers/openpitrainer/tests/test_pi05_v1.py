@@ -1109,3 +1109,91 @@ def test_serving_client_continuity_queue_bounds_and_eval_gate_hardening(tmp_path
     )
     assert rep_drift["checks"]["trained_rtc_prefix_exact"] is False
     assert rep_drift["gate_passed"] is False
+
+
+def test_projection_init_modes_and_58d_calibration_guard(tmp_path):
+    from types import SimpleNamespace
+
+    from dlc_launch import build_plan
+    from model import DEFAULT_PROJECTION_INIT, pretrained_action_dim
+    from train import _should_run_readout_calibration, resolve_projection_init_settings
+
+    # 1) Default mainline mode is ortho_zero_out (no Step-0 calibration); opt-in zero & plan_d work cleanly.
+    assert DEFAULT_PROJECTION_INIT == "ortho_zero_out"
+    assert resolve_projection_init_settings(None, None) == ("ortho_zero_out", False, "ortho_zero_out_v1")
+    assert resolve_projection_init_settings("ortho_zero_out", None) == ("ortho_zero_out", False, "ortho_zero_out_v1")
+    assert resolve_projection_init_settings("zero", None) == ("zero", False, "zero_v1")
+    assert resolve_projection_init_settings("plan_d", None) == ("plan_d", True, "plan_d_channel_ortho_ridge_v1")
+    assert resolve_projection_init_settings("plan_d", False) == ("ortho_zero_out", False, "ortho_zero_out_v1")
+    assert resolve_projection_init_settings("ortho_zero_out", True) == ("plan_d", True, "plan_d_channel_ortho_ridge_v1")
+    with pytest.raises(ValueError, match="Cannot combine"):
+        resolve_projection_init_settings("zero", True)
+
+    # 2) pretrained_action_dim inspects Orbax _METADATA and guards 58-D warm-start checkpoints.
+    def write_meta(root: Path, action_dim: int):
+        p = root / "params"
+        p.mkdir(parents=True, exist_ok=True)
+        (p / "_METADATA").write_text(
+            json.dumps(
+                {
+                    "tree_metadata": {
+                        "out": {
+                            "key_metadata": [
+                                {"key": "params", "key_type": 2},
+                                {"key": "action_out_proj", "key_type": 2},
+                                {"key": "kernel", "key_type": 2},
+                            ],
+                            "value_metadata": {"write_shape": [1024, action_dim]},
+                        }
+                    }
+                }
+            )
+        )
+
+    ckpt_32 = tmp_path / "ckpt32"
+    ckpt_58 = tmp_path / "ckpt58"
+    ckpt_nometa = tmp_path / "ckpt_nometa"
+    write_meta(ckpt_32, 32)
+    write_meta(ckpt_58, 58)
+    assert pretrained_action_dim(ckpt_32 / "params") == 32
+    assert pretrained_action_dim(ckpt_58 / "params") == 58
+    assert pretrained_action_dim(ckpt_nometa / "params") is None
+
+    def make_state(tail_val: float):
+        k = np.zeros((16, 58), dtype=np.float32)
+        k[:, :32] = 0.5
+        k[:, 32:] = tail_val
+        b = np.zeros((58,), dtype=np.float32)
+        b[32:] = tail_val
+        return SimpleNamespace(
+            params={
+                "action_out_proj": {
+                    "kernel": SimpleNamespace(value=jnp.asarray(k)),
+                    "bias": SimpleNamespace(value=jnp.asarray(b)),
+                }
+            }
+        )
+
+    assert _should_run_readout_calibration(ckpt_32, make_state(0.0)) == (True, "expanded_from_32d")
+    assert _should_run_readout_calibration(ckpt_58, make_state(0.0))[0] is False
+    assert _should_run_readout_calibration(ckpt_58, make_state(0.1))[0] is False
+    assert _should_run_readout_calibration(ckpt_nometa, make_state(0.1)) == (False, "expanded_readout_already_nonzero")
+    assert _should_run_readout_calibration(ckpt_nometa, make_state(0.0)) == (True, "expanded_from_32d")
+
+    # 3) dlc_launch.build_plan defaults to ortho_zero_out with calibration disabled and supports explicit opt-in.
+    src = tmp_path / "proj_src"
+    make_source(src, lengths=(12,))
+    prep = tmp_path / "proj_prep"
+    prepare([str(src)], prep)
+    p_default = build_plan(run_id="r-def", run_root=tmp_path / "run_def", prepared_data=prep, gpus=2, batch_size=4)
+    assert p_default["projection_init"] == "ortho_zero_out"
+    assert p_default["projection_init_contract"] == "ortho_zero_out_v1"
+    assert p_default["calibrate_expanded_readout"] is False
+    p_zero = build_plan(
+        run_id="r-z", run_root=tmp_path / "run_z", prepared_data=prep, gpus=2, batch_size=4, projection_init="zero"
+    )
+    assert p_zero["projection_init"] == "zero" and p_zero["calibrate_expanded_readout"] is False
+    p_plan_d = build_plan(
+        run_id="r-d", run_root=tmp_path / "run_d", prepared_data=prep, gpus=2, batch_size=4, projection_init="plan_d"
+    )
+    assert p_plan_d["projection_init"] == "plan_d" and p_plan_d["calibrate_expanded_readout"] is True

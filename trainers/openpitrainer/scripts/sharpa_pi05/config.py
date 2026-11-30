@@ -8,7 +8,13 @@ from pathlib import Path
 import flax.nnx as nnx
 import numpy as np
 from bbox import LEGACY_QUERY_IDS
-from model import SharpaConfig, SharpaWeightLoader
+from model import (
+    DEFAULT_PROJECTION_INIT,
+    PROJECTION_INIT_CONTRACTS,
+    SharpaConfig,
+    SharpaWeightLoader,
+    normalize_projection_init,
+)
 from openpi import transforms
 from openpi.shared import normalize
 from openpi.training import config as cfg
@@ -107,6 +113,7 @@ def build(settings, resume=False, checkpoint=None):
             for k, v in raw.items()
         }
         normalize.save(asset_root / identifier, stats)
+    projection_init = normalize_projection_init(settings.get("projection_init", DEFAULT_PROJECTION_INIT))
     return TrainConfig(
         name="sharpa_pi05",
         exp_name=Path(settings["output"]).name,
@@ -118,7 +125,10 @@ def build(settings, resume=False, checkpoint=None):
         ),
         # If a crashed run has no committed checkpoint yet, OpenPI falls back
         # to fresh initialization. Keep the pretrained loader available then.
-        weight_loader=SharpaWeightLoader(str(Path(settings["pretrained"]) / "params")),
+        weight_loader=SharpaWeightLoader(
+            str(Path(settings["pretrained"]) / "params"),
+            mode=projection_init,
+        ),
         freeze_filter=nnx.Nothing,
         batch_size=settings["batch_size"],
         num_train_steps=settings["steps"],
@@ -150,6 +160,7 @@ def build(settings, resume=False, checkpoint=None):
             "action_dim": 58,
             "action_mode": "absolute_joint",
             "normalization": normalization,
+            "projection_init": PROJECTION_INIT_CONTRACTS[projection_init],
             "state_clip_range": list(STATE_CLIP_RANGE),
             "rtc_max_delay": 10,
             "tail": "repeat_last_mask_global_valid_mean",

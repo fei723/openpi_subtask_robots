@@ -6,7 +6,7 @@ This document defines the single canonical PI0.5-RTC pipeline for Tianji + Sharp
 
 | Layer | Locked Standard | Notes |
 |---|---|---|
-| **Trainer & Runtime** | `trainers/openpitrainer` (JAX / FSDP) | Full-model fine-tuning from released `pi05_base`, Plan D 32→58 projection expansion (top-256 active-channel orthogonal input + Step-0 frozen-feature ridge readout calibration), fresh optimizer/LR schedule (1× uniform), EMA 0.99 |
+| **Trainer & Runtime** | `trainers/openpitrainer` (JAX / FSDP) | Full-model fine-tuning from released `pi05_base`, LoRA-style asymmetric 32→58 expansion (`ortho_zero_out_v1`: top-256 active-channel orthogonal input + zero output/bias; optional `--projection-init zero` or `plan_d`), fresh optimizer/LR schedule (1× uniform), EMA 0.99 |
 | **Action / State Space** | 58-D `absolute_joint` (rad): `left_arm(7) + left_hand(22) + right_arm(7) + right_hand(22)` | Matches `DataWasher v5` LeRobot v3 layout |
 | **Horizon & RTC** | `action_horizon = 50`, `train_time_rtc_max_delay = 10` (`clean_prefix` at $t=0$) | `tail = repeat_last`, invalid tail tokens masked in BOTH suffix attention (`~action_valid`) and global valid-target loss |
 | **Normalization** | `q01q99` computed strictly on training-split valid frames | `minmax` retained only as explicit opt-in / legacy reload |
@@ -93,9 +93,9 @@ No code changes are required to add new tasks, cameras, box/point targets, or mu
 }
 ```
 
-## 4. Compatibility Guarantees (`pi05-sharpa-v1.2`)
+## 4. Compatibility Guarantees (`pi05-sharpa-v1.3`)
 
-- **Plan D 32→58 Projection Expansion (`plan_d_channel_ortho_ridge_v1`)**: Preserves pretrained `0:32` projections untouched; initializes expanded `32:58` input rows inside the top-256 active readout channels strictly orthogonal to `0:32` at matched pretrained row norm; then performs a ~2 s Step-0 frozen-feature ridge regression fit (`lambda = 0.1`) for `action_out_proj[:, 32:58]` and `bias[32:58]` on real training batches before update 1. Keeps exact 58-D checkpoint/inference compatibility and uniform 1× (`2.5e-5`) LR.
+- **Asymmetric 32→58 Projection Expansion (`ortho_zero_out_v1`, default)**: Preserves pretrained `0:32` projections untouched; initializes expanded `32:58` input rows inside the top-256 active readout channels strictly orthogonal to `0:32` at matched pretrained row norm; keeps `action_out_proj[:, 32:58]` and `bias[32:58]` at exact `0` (LoRA/ControlNet zero-out warm-start, zero Step-1 gradient shock and zero Step-0 calibration overhead). Explicit opt-in switches `--projection-init zero` (legacy baseline) and `--projection-init plan_d` (adds Step-0 ridge calibration, strictly guarded against overwriting already-58-D warm-start checkpoints) are available for controlled A/B runs. Keeps exact 58-D checkpoint/inference compatibility and uniform 1× (`2.5e-5`) LR.
 - **Data Contract Enforcement**: `prepare.py` CLI automatically reads `meta/training_selection.json`, `meta/temporal_quality.json`, `meta/segment_mapping.json`, and `meta/holdout_split.json`, groups washed segments by original source recording to prevent train/val leakage, and breaks action horizons at timestamp gaps (`> 1.5 / fps`).
 - **Same Branch for Training, Eval, and Real-Robot Deployment**: Both the GPU policy server (`adapter/serve_pi05.py`), offline eval gate (`adapter/eval_pi05.py`), and both robot-side clients (`adapter/pi05_rtc_rxmotion.py` for 30 Hz async Trained RTC and `adapter/pi05_rxmotion.py` for serial fallback with cross-chunk continuity) live on `release/pi05-sharpa-v1` and are automatically bundled into every checkpoint's `adapter/` directory.
 - **No `RxTianjiSharpa` Core Edits Required**: `adapter/pi05_rtc_rxmotion.py` speaks the robot executor's existing ROS2 topic contract (`/tianji_arm/{left,right}/joint_state`, `/wave/{left,right}/joint_states`, `/camera/*/compressed`, `/inference/executor_enabled`, `/inference/action_chunk` 58-D `Float32MultiArray`) directly.

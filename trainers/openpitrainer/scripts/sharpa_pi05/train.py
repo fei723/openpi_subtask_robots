@@ -63,6 +63,42 @@ def _available_memory_bytes():
     return min(candidates) if candidates else 0
 
 
+def resolve_projection_init_settings(projection_init=None, calibrate_expanded_readout=None):
+    """Resolve projection initialization mode and whether Step-0 ridge calibration should run."""
+    from model import DEFAULT_PROJECTION_INIT, PROJECTION_INIT_CONTRACTS, normalize_projection_init
+
+    mode = normalize_projection_init(projection_init if projection_init is not None else DEFAULT_PROJECTION_INIT)
+    if calibrate_expanded_readout is None:
+        calibrate = mode == "plan_d"
+    else:
+        calibrate = bool(calibrate_expanded_readout)
+        if mode == "zero" and calibrate:
+            raise ValueError(
+                "Cannot combine --projection-init zero with --calibrate-expanded-readout; use --projection-init plan_d"
+            )
+        if mode == "ortho_zero_out" and calibrate:
+            mode = "plan_d"
+        elif mode == "plan_d" and not calibrate:
+            mode = "ortho_zero_out"
+    return mode, calibrate, PROJECTION_INIT_CONTRACTS[mode]
+
+
+def _should_run_readout_calibration(pretrained_dir, state):
+    """Guard Step-0 calibration so already-58-D warm-start checkpoints are never overwritten."""
+    import jax
+    import numpy as np
+    from model import BASE_ACTION_DIM, pretrained_action_dim
+
+    src_dim = pretrained_action_dim(Path(pretrained_dir) / "params")
+    if src_dim is not None and src_dim != BASE_ACTION_DIM:
+        return False, f"pretrained_action_dim_{src_dim}_already_expanded"
+    out_k = np.asarray(jax.device_get(state.params["action_out_proj"]["kernel"].value[:, BASE_ACTION_DIM:]))
+    out_b = np.asarray(jax.device_get(state.params["action_out_proj"]["bias"].value[BASE_ACTION_DIM:]))
+    if not (np.all(out_k == 0) and np.all(out_b == 0)):
+        return False, "expanded_readout_already_nonzero"
+    return True, "expanded_from_32d"
+
+
 def _calibrate_expanded_readout(
     state,
     state_shard,
@@ -138,7 +174,7 @@ def run(settings, resume):
     from bbox import LEGACY_QUERY_IDS, encode_bbox_queries, load_bbox_targets
     from config import DEFAULT_BBOX_LOSS_WEIGHT, PI05_CONTRACT_VERSION, STATE_CLIP_RANGE, build
     from dataset import install_loader
-    from model import EXPANDED_READOUT_RIDGE_LAMBDA, PROJECTION_INIT_CONTRACT
+    from model import EXPANDED_READOUT_RIDGE_LAMBDA
     from openpi.training import data_loader, sharding
     from epoch_schedule import epoch_at, data_cursor
     from prepare import CAMERAS, FIELDS
@@ -214,11 +250,15 @@ def run(settings, resume):
         ):
             raise ValueError("Affordance supervision has zero labeled point anchors in training split")
         print("BBOX_LABELS " + json.dumps(bbox_summary), flush=True)
-    calibrate_readout = bool(settings.get("calibrate_expanded_readout", True))
+    projection_init_mode, calibrate_readout, projection_init_contract = resolve_projection_init_settings(
+        settings.get("projection_init"),
+        settings.get("calibrate_expanded_readout"),
+    )
     calibration_batches = int(settings.get("calibration_batches", 4))
     calibration_ridge = float(settings.get("calibration_ridge", EXPANDED_READOUT_RIDGE_LAMBDA))
     if calibration_batches < 1 or not math.isfinite(calibration_ridge) or calibration_ridge <= 0:
         raise ValueError("calibration_batches must be >= 1 and calibration_ridge must be positive finite")
+    settings["projection_init"] = projection_init_mode
     settings["calibrate_expanded_readout"] = calibrate_readout
     settings["calibration_batches"] = calibration_batches
     settings["calibration_ridge"] = calibration_ridge
@@ -324,7 +364,7 @@ def run(settings, resume):
         "version": 1,
         "contract_version": PI05_CONTRACT_VERSION,
         "state_clip_range": list(STATE_CLIP_RANGE),
-        "projection_init": PROJECTION_INIT_CONTRACT if calibrate_readout else "plan_d_channel_ortho_uncalibrated_v1",
+        "projection_init": projection_init_contract,
         "settings": settings,
         "model": dataclasses.asdict(config.model),
         "fields": FIELDS,
@@ -362,20 +402,28 @@ def run(settings, resume):
         if int(state.step) < settings.get("resume_completed_updates", 0):
             raise ValueError("Restored optimizer step predates the migration checkpoint")
     elif calibrate_readout:
-        state, cal_stats = _calibrate_expanded_readout(
-            state,
-            state_shard,
-            loader,
-            mesh,
-            data_shard,
-            replicated,
-            cal_rng,
-            num_batches=calibration_batches,
-            ridge_lambda=calibration_ridge,
-        )
-        manifest["projection_calibration"] = cal_stats
-        (config.checkpoint_dir / "training_manifest.json").write_text(json.dumps(manifest, indent=2))
-        print("PROJECTION_CALIBRATION " + json.dumps(cal_stats), flush=True)
+        run_cal, cal_reason = _should_run_readout_calibration(settings["pretrained"], state)
+        if run_cal:
+            state, cal_stats = _calibrate_expanded_readout(
+                state,
+                state_shard,
+                loader,
+                mesh,
+                data_shard,
+                replicated,
+                cal_rng,
+                num_batches=calibration_batches,
+                ridge_lambda=calibration_ridge,
+            )
+            manifest["projection_calibration"] = cal_stats
+            (config.checkpoint_dir / "training_manifest.json").write_text(json.dumps(manifest, indent=2))
+            print("PROJECTION_CALIBRATION " + json.dumps(cal_stats), flush=True)
+        else:
+            skip_info = {"skipped": True, "reason": cal_reason}
+            manifest["projection_init"] = "pretrained_58d_preserved"
+            manifest["projection_calibration"] = skip_info
+            (config.checkpoint_dir / "training_manifest.json").write_text(json.dumps(manifest, indent=2))
+            print("PROJECTION_CALIBRATION_SKIPPED " + json.dumps(skip_info), flush=True)
     jax.block_until_ready(state)
     # Initialization/calibration have different large executables from the train step.
     # Release their caches before allocating the gradient/update workspace.
@@ -558,8 +606,14 @@ if __name__ == "__main__":
     p.add_argument("--checkpoint-ram-wait-seconds", type=float, default=600)
     p.add_argument("--keep-local-checkpoint", action=argparse.BooleanOptionalAction, default=True,
                    help="Keep the latest archived intermediate checkpoint in local storage")
-    p.add_argument("--calibrate-expanded-readout", action=argparse.BooleanOptionalAction, default=True,
-                   help="Plan D Step 2: ridge-calibrate expanded readout dims 32:58 on frozen expert features before step 1")
+    p.add_argument(
+        "--projection-init",
+        choices=("ortho_zero_out", "zero", "plan_d"),
+        default="ortho_zero_out",
+        help="32->58 projection expansion policy: ortho_zero_out (default LoRA-style active-channel ortho input + zero output), zero (legacy all-zero), or plan_d (ortho input + Step-0 ridge readout calibration)",
+    )
+    p.add_argument("--calibrate-expanded-readout", action=argparse.BooleanOptionalAction, default=None,
+                   help="Optional override for Step-0 ridge readout calibration (defaults to True only for --projection-init plan_d)")
     p.add_argument("--calibration-batches", type=int, default=4,
                    help="Number of training batches used for Step-0 readout ridge calibration")
     p.add_argument("--calibration-ridge", type=float, default=0.1,

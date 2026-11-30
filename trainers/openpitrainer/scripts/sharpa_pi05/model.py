@@ -1,6 +1,8 @@
 """58-D pi05 with global valid-target normalization and trained RTC."""
 
 import dataclasses
+import json
+from pathlib import Path
 
 import augmax
 import flax.nnx as nnx
@@ -293,7 +295,62 @@ TARGET_ACTION_DIM = 58
 EXPANDED_INPUT_ACTIVE_CHANNELS = 256
 EXPANDED_INPUT_INIT_SEED = 42
 EXPANDED_READOUT_RIDGE_LAMBDA = 0.1
-PROJECTION_INIT_CONTRACT = "plan_d_channel_ortho_ridge_v1"
+DEFAULT_PROJECTION_INIT = "ortho_zero_out"
+PROJECTION_INIT_MODES = ("ortho_zero_out", "zero", "plan_d")
+PROJECTION_INIT_CONTRACTS = {
+    "ortho_zero_out": "ortho_zero_out_v1",
+    "zero": "zero_v1",
+    "plan_d": "plan_d_channel_ortho_ridge_v1",
+}
+PROJECTION_INIT_ALIASES = {
+    "ortho_zero_out": "ortho_zero_out",
+    "ortho_zero_out_v1": "ortho_zero_out",
+    "plan_d_channel_ortho_uncalibrated_v1": "ortho_zero_out",
+    "zero": "zero",
+    "zero_v1": "zero",
+    "plan_d": "plan_d",
+    "plan_d_channel_ortho_ridge_v1": "plan_d",
+}
+PROJECTION_INIT_CONTRACT = PROJECTION_INIT_CONTRACTS[DEFAULT_PROJECTION_INIT]
+
+
+def normalize_projection_init(mode: str | None) -> str:
+    """Normalize a projection-init mode or legacy contract string to a canonical mode name."""
+    if mode is None:
+        return DEFAULT_PROJECTION_INIT
+    resolved = PROJECTION_INIT_ALIASES.get(str(mode))
+    if resolved is None:
+        raise ValueError(
+            f"Unsupported projection_init={mode!r}; expected one of {PROJECTION_INIT_MODES}"
+        )
+    return resolved
+
+
+def pretrained_action_dim(params_path: str | Path) -> int | None:
+    """Inspect Orbax _METADATA to detect pretrained action_dim without loading weights."""
+    meta_path = Path(params_path) / "_METADATA"
+    if not meta_path.is_file():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text())
+    except Exception:
+        return None
+    tree_meta = meta.get("tree_metadata")
+    if not isinstance(tree_meta, dict):
+        return None
+    for entry in tree_meta.values():
+        key_meta = entry.get("key_metadata") if isinstance(entry, dict) else None
+        val_meta = entry.get("value_metadata") if isinstance(entry, dict) else None
+        if not isinstance(key_meta, list) or not isinstance(val_meta, dict):
+            continue
+        keys = [str(item.get("key")) for item in key_meta if isinstance(item, dict)]
+        if keys and keys[-1] == "value":
+            keys = keys[:-1]
+        if len(keys) >= 2 and keys[-2:] == ["action_out_proj", "kernel"]:
+            shape = val_meta.get("write_shape") or val_meta.get("shape")
+            if isinstance(shape, list) and len(shape) == 2:
+                return int(shape[-1])
+    return None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -348,8 +405,10 @@ def _init_expanded_input_rows(
         g = rng.standard_normal((k, extra_dims))
         proj = g - q @ (q.T @ g)
         proj = proj - q @ (q.T @ proj)
-        u_new, _ = np.linalg.qr(proj, mode="reduced")
+        u_new, r_new = np.linalg.qr(proj, mode="reduced")
         # Guarantee positive diagonal sign convention for determinism across BLAS versions.
+        signs = np.where(np.diag(r_new) >= 0.0, 1.0, -1.0)
+        u_new = u_new * signs[None, :]
         u_full = np.zeros((hidden_dim, extra_dims), dtype=np.float64)
         u_full[selected, :] = u_new
         return (target_norm * u_full.T).astype(pretrained_in.dtype)
@@ -462,9 +521,11 @@ def expand_projection_weights(
     loaded,
     reference,
     *,
+    mode: str = DEFAULT_PROJECTION_INIT,
     seed: int = EXPANDED_INPUT_INIT_SEED,
     active_channels: int = EXPANDED_INPUT_ACTIVE_CHANNELS,
 ):
+    resolved_mode = normalize_projection_init(mode)
     flat = traverse_util.flatten_dict(loaded, sep="/")
     ref = traverse_util.flatten_dict(reference, sep="/")
     if flat.keys() != ref.keys():
@@ -498,7 +559,7 @@ def expand_projection_weights(
         result = np.zeros(target.shape, dtype=target.dtype)
         slices = tuple(slice(0, s) for s in value.shape)
         result[slices] = value
-        if normalized == "action_in_proj/kernel":
+        if normalized == "action_in_proj/kernel" and resolved_mode != "zero":
             result[BASE_ACTION_DIM:, :] = _init_expanded_input_rows(
                 value,
                 raw_out_kernel,
@@ -513,6 +574,7 @@ def expand_projection_weights(
 @dataclasses.dataclass(frozen=True)
 class SharpaWeightLoader:
     params_path: str
+    mode: str = DEFAULT_PROJECTION_INIT
     init_seed: int = EXPANDED_INPUT_INIT_SEED
     active_channels: int = EXPANDED_INPUT_ACTIVE_CHANNELS
 
@@ -521,6 +583,7 @@ class SharpaWeightLoader:
         return expand_projection_weights(
             loaded,
             params,
+            mode=self.mode,
             seed=self.init_seed,
             active_channels=self.active_channels,
         )

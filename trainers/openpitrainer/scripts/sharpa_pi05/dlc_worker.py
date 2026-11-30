@@ -363,6 +363,20 @@ def main(plan_path):
             command += ["--no-keep-local-checkpoint"]
         if plan.get("save_first_update"):
             command += ["--save-first-update"]
+        if "projection_init" in plan:
+            projection_aliases = {
+                "ortho_zero_out": "ortho_zero_out",
+                "ortho_zero_out_v1": "ortho_zero_out",
+                "plan_d_channel_ortho_uncalibrated_v1": "ortho_zero_out",
+                "zero": "zero",
+                "zero_v1": "zero",
+                "plan_d": "plan_d",
+                "plan_d_channel_ortho_ridge_v1": "plan_d",
+            }
+            raw_proj = str(plan["projection_init"])
+            if raw_proj not in projection_aliases:
+                raise ValueError(f"Unsupported plan projection_init: {raw_proj!r}")
+            command += ["--projection-init", projection_aliases[raw_proj]]
         if "calibrate_expanded_readout" in plan:
             command += [
                 "--calibrate-expanded-readout"

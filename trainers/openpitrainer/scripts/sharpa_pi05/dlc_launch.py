@@ -13,7 +13,12 @@ import subprocess
 import tarfile
 
 from config import DEFAULT_BBOX_LOSS_WEIGHT, PI05_CONTRACT_VERSION, STATE_CLIP_RANGE, build
-from model import PROJECTION_INIT_CONTRACT
+from model import (
+    DEFAULT_PROJECTION_INIT,
+    PROJECTION_INIT_CONTRACTS,
+    PROJECTION_INIT_MODES,
+    normalize_projection_init,
+)
 from schedule import DEFAULT_CHECKPOINT_INTERVAL_EPOCHS, training_plan
 from visual_preprocessing import camera_enabled
 
@@ -158,6 +163,7 @@ def build_plan(
     epochs: int = 10,
     checkpoint_interval_epochs: float = DEFAULT_CHECKPOINT_INTERVAL_EPOCHS,
     normalization: str = "q01q99",
+    projection_init: str = DEFAULT_PROJECTION_INIT,
     archive_train_state: str = "latest",
     workers: int = 12,
     video_backend: str = "auto",
@@ -190,6 +196,7 @@ def build_plan(
         raise ValueError(f"Global batch_size={batch_size} must be divisible by gpus={gpus}")
     if normalization not in ("minmax", "q01q99"):
         raise ValueError(f"Unsupported normalization: {normalization}")
+    resolved_projection_init = normalize_projection_init(projection_init)
     if archive_train_state not in ("latest", "all", "none"):
         raise ValueError(f"Unsupported archive_train_state: {archive_train_state}")
     resolved_bbox_weight = (
@@ -241,8 +248,9 @@ def build_plan(
     plan.update(
         contract_version=PI05_CONTRACT_VERSION,
         state_clip_range=list(STATE_CLIP_RANGE),
-        projection_init=PROJECTION_INIT_CONTRACT,
-        calibrate_expanded_readout=True,
+        projection_init=resolved_projection_init,
+        projection_init_contract=PROJECTION_INIT_CONTRACTS[resolved_projection_init],
+        calibrate_expanded_readout=(resolved_projection_init == "plan_d"),
         model="pi05",
         pretrained=pretrained,
         initialization_checkpoint=str(Path(pretrained) / "params"),
@@ -343,6 +351,7 @@ def validate_offline(plan: dict, prepared_data: Path, tmp_output_dir: Path):
         "output": str(tmp_output_dir / "checkpoints"),
         "pretrained": plan["pretrained"],
         "normalization": plan["normalization"],
+        "projection_init": plan.get("projection_init", DEFAULT_PROJECTION_INIT),
         "batch_size": plan["batch_size"],
         "steps": plan["steps"],
         "save_freq": plan["save_freq"],
@@ -493,6 +502,7 @@ def main(argv=None):
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--checkpoint-interval-epochs", type=float, default=DEFAULT_CHECKPOINT_INTERVAL_EPOCHS)
     p.add_argument("--normalization", choices=("q01q99", "minmax"), default="q01q99")
+    p.add_argument("--projection-init", choices=PROJECTION_INIT_MODES, default=DEFAULT_PROJECTION_INIT)
     p.add_argument("--archive-train-state", choices=("latest", "all", "none"), default="latest")
     p.add_argument("--workers", type=int, default=12)
     p.add_argument("--video-backend", choices=("auto", "torchcodec", "pyav"), default="auto")
@@ -562,6 +572,7 @@ def main(argv=None):
         epochs=args.epochs,
         checkpoint_interval_epochs=args.checkpoint_interval_epochs,
         normalization=args.normalization,
+        projection_init=args.projection_init,
         archive_train_state=args.archive_train_state,
         workers=args.workers,
         video_backend=args.video_backend,
