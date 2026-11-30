@@ -66,6 +66,10 @@ def run(settings, resume):
         raise ValueError("Affordance weight must be finite and non-negative and requires annotations")
     settings["affordance_loss_weight"] = point_weight
     settings.setdefault("bbox_spatial_augmentation", True)
+    normalization = settings.get("normalization", "q01q99")
+    if normalization not in ("q01q99", "minmax"):
+        raise ValueError(f"Unsupported normalization: {normalization}")
+    settings["normalization"] = normalization
     bbox_targets = bbox_summary = None
     if weight or point_weight:
         bbox_targets, bbox_summary = load_bbox_targets(settings["dataset"], annotations)
@@ -121,9 +125,10 @@ def run(settings, resume):
                 ("affordance_loss_weight", 0.0),
                 ("bbox_annotation_sha256", None),
                 ("bbox_spatial_augmentation", False),
+                ("normalization", "q01q99"),
             ):
                 if previous.get(field, default) != settings.get(field, default):
-                    raise ValueError(f"Resume requires the original bbox training settings: {field}")
+                    raise ValueError(f"Resume requires the original training settings: {field}")
             if weight or point_weight:
                 previous_queries = previous.get("bbox_query_token_ids", LEGACY_QUERY_IDS)
                 if tuple(tuple(query) for query in previous_queries) != settings["bbox_query_token_ids"]:
@@ -139,7 +144,7 @@ def run(settings, resume):
         "model": dataclasses.asdict(config.model),
         "fields": FIELDS,
         "cameras": CAMERAS,
-        "normalization": "q01q99",
+        "normalization": normalization,
         "finetune": "full_model",
         "loss": "sum(valid non-RTC-prefix squared errors)/(valid actions*58)",
         "tail": "repeat last action, exclude padded targets",
@@ -311,6 +316,7 @@ if __name__ == "__main__":
     p.add_argument("--archive", help="OSS-mounted archive directory; saves local Orbax files first")
     p.add_argument("--log-freq", type=int, default=10)
     p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--normalization", choices=("q01q99", "minmax"), default="q01q99")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--fsdp-devices", type=int, default=4)
     p.add_argument("--resume", action="store_true")

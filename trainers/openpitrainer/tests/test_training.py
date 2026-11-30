@@ -152,3 +152,77 @@ def test_config_norms_and_self_contained_adapter(tmp_path):
         cwd=cp / "adapter",
         check=True,
     )
+
+
+def test_minmax_normalization_export_and_checkpoint_reload(tmp_path):
+    import pytest
+
+    dataset = tmp_path / "data"
+    dataset.mkdir()
+    raw = {
+        k: dict(
+            mean=np.zeros(58).tolist(),
+            std=np.ones(58).tolist(),
+            q01=np.linspace(-1.0, 0.0, 58).tolist(),
+            q99=np.linspace(1.0, 2.0, 58).tolist(),
+            min=np.linspace(-1.5, -0.2, 58).tolist(),
+            max=np.linspace(1.5, 2.8, 58).tolist(),
+        )
+        for k in ("state", "actions")
+    }
+    (dataset / "stats.json").write_text(json.dumps(raw))
+    settings = dict(
+        dataset=str(dataset),
+        output=str(tmp_path / "run"),
+        pretrained="/unused/base",
+        batch_size=2,
+        steps=2,
+        save_freq=1,
+        fsdp_devices=1,
+        workers=0,
+        normalization="minmax",
+    )
+    cfg = build(settings)
+    assert cfg.data.assets.asset_id == "sharpa58_minmax"
+    assert cfg.policy_metadata["normalization"] == "minmax"
+    norms = normalize.load(Path(cfg.data.assets.assets_dir) / cfg.data.assets.asset_id)
+    for k in norms:
+        np.testing.assert_allclose(norms[k].q01, raw[k]["min"])
+        np.testing.assert_allclose(norms[k].q99, raw[k]["max"])
+    cp = tmp_path / "run/2"
+    cp.mkdir(parents=True)
+    normalize.save(cp / "assets/sharpa58_minmax", norms)
+    manifest = dict(
+        version=1,
+        settings=settings,
+        model=dataclasses.asdict(cfg.model),
+        fields=FIELDS,
+        cameras=CAMERAS,
+        normalization="minmax",
+        finetune="full_model",
+        loss="global_valid_action_elements",
+        optimizer=dataclasses.asdict(cfg.optimizer),
+        lr_schedule=dataclasses.asdict(cfg.lr_schedule),
+        ema_decay=0.99,
+        deployment_params="EMA",
+        dataset=dict(fps=30, sources=["/data/source"], frames=20, episodes=2),
+    )
+    write_deployment_metadata(cp, manifest)
+    validate_workbench_export(cp, 2)
+    wb = json.loads((cp / "workbench.json").read_text())
+    assert wb["normalization"] == "minmax"
+    assert wb["training"]["normalization"] == "minmax"
+    assert (cp / "assets/sharpa/norm_stats.json").read_bytes() == (
+        cp / "assets/sharpa58_minmax/norm_stats.json"
+    ).read_bytes()
+    reloaded_cfg = build(manifest["settings"], checkpoint=cp)
+    assert reloaded_cfg.data.assets.asset_id == "sharpa58_minmax"
+    assert reloaded_cfg.policy_metadata["normalization"] == "minmax"
+    reloaded_norms = normalize.load(
+        Path(reloaded_cfg.data.assets.assets_dir) / reloaded_cfg.data.assets.asset_id
+    )
+    for k in reloaded_norms:
+        np.testing.assert_allclose(reloaded_norms[k].q01, raw[k]["min"])
+        np.testing.assert_allclose(reloaded_norms[k].q99, raw[k]["max"])
+    with pytest.raises(ValueError, match="Unsupported normalization"):
+        build({**settings, "normalization": "invalid"})

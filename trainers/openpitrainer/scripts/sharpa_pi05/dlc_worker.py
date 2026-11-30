@@ -43,7 +43,8 @@ def main(plan_path):
         tokenizer.parent.mkdir(parents=True)
         shutil.copyfile(plan["tokenizer"], tokenizer)
         os.environ.update(OPENPI_DATA_HOME=str(cache / "assets"),
-                          JAX_CACHE_DIR=str(cache / "jax-cache"), OPENPI_VIDEO_BACKEND="pyav")
+                          JAX_CACHE_DIR=str(cache / "jax-cache"),
+                          OPENPI_VIDEO_BACKEND=str(plan.get("video_backend", "pyav")))
         # Older submitted plans were frozen with one checkpoint per epoch.
         checkpoint_interval = plan.get("checkpoint_interval_epochs", 1.0)
         actual = training_plan(cache / "dataset", plan["batch_size"], plan["epochs"],
@@ -57,7 +58,10 @@ def main(plan_path):
                    "--dataset", str(cache / "dataset"), "--pretrained", plan["pretrained"],
                    "--batch-size", str(plan["batch_size"]), "--epochs", str(plan["epochs"]),
                    "--checkpoint-interval-epochs", str(checkpoint_interval),
-                   "--fsdp-devices", str(gpus), "--workers", "4", "--seed", "42", "--log-freq", "10"]
+                   "--fsdp-devices", str(gpus), "--workers", str(plan.get("workers", 4)),
+                   "--seed", str(plan.get("seed", 42)), "--log-freq", "10"]
+        if "normalization" in plan:
+            command += ["--normalization", str(plan["normalization"])]
         if plan.get("bbox_annotations"):
             from bbox import load_bbox_targets
 
@@ -71,6 +75,12 @@ def main(plan_path):
             command += ["--bbox-loss-weight", str(plan["bbox_loss_weight"])]
         if "affordance_loss_weight" in plan:
             command += ["--affordance-loss-weight", str(plan["affordance_loss_weight"])]
+        if "bbox_spatial_augmentation" in plan:
+            command += [
+                "--bbox-spatial-augmentation"
+                if plan["bbox_spatial_augmentation"]
+                else "--no-bbox-spatial-augmentation"
+            ]
         if plan.get("checkpoint_min_free_gib"):
             command += ["--checkpoint-min-free-gib", str(plan["checkpoint_min_free_gib"])]
         if "checkpoint_ram_wait_seconds" in plan:
@@ -107,7 +117,8 @@ def main(plan_path):
                                            "effective_epochs": row["epoch"], "total_updates": row["total"],
                                            "loss_last": row["loss"], **{
                                                key: row[key] for key in ("loss_action", "bbox_ce", "bbox_token_accuracy", "bbox_boxes",
-                                                                        "affordance_ce", "affordance_token_accuracy", "affordance_points")
+                                                                        "affordance_ce", "affordance_token_accuracy", "affordance_points",
+                                                                        "avg_seconds_per_step", "eta_hours", "grad_norm", "param_norm")
                                                if key in row
                                            }})
                     elif line.startswith("CHECKPOINT_ARCHIVED ") and stage == "formal":

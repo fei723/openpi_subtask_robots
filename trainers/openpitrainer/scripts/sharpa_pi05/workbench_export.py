@@ -80,7 +80,7 @@ def workbench_manifest(manifest, step):
         model["action_dim"] != 58
         or not model["pi05"]
         or not model["discrete_state_input"]
-        or manifest["normalization"] != "q01q99"
+        or manifest["normalization"] not in ("q01q99", "minmax")
         or manifest["finetune"] != "full_model"
         or manifest["fields"] != [list(x) for x in FIELDS]
         or manifest["cameras"] != list(CAMERAS)
@@ -99,7 +99,7 @@ def workbench_manifest(manifest, step):
         contract=None,
         mapping={},
         state_ee=False,
-        normalization="q01q99",
+        normalization=manifest["normalization"],
         tail="repeat",
         padding_loss_mask=True,
         loss_reduction="global_valid_action_elements",
@@ -141,7 +141,7 @@ def workbench_manifest(manifest, step):
         checkpoint_format="openpi_orbax",
         action_format="joint_abs",
         contract=None,
-        normalization="q01q99",
+        normalization=manifest["normalization"],
         state_ee=False,
         horizon=horizon,
         action_horizon=horizon,
@@ -176,7 +176,7 @@ def write_workbench_export(checkpoint, manifest):
     checkpoint = Path(checkpoint)
     # Canonicalize tuples just as the on-disk training manifest does.
     meta = workbench_manifest(json.loads(json.dumps(manifest)), int(checkpoint.name))
-    source = checkpoint / "assets/sharpa58_q01q99/norm_stats.json"
+    source = checkpoint / f"assets/sharpa58_{manifest['normalization']}/norm_stats.json"
     destination = checkpoint / "assets/sharpa/norm_stats.json"
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_suffix(".tmp")
@@ -194,7 +194,7 @@ def validate_workbench_export(checkpoint, step):
     meta = json.loads((checkpoint / "workbench.json").read_text())
     if meta != workbench_manifest(manifest, step):
         raise ValueError("Workbench metadata differs from the actual training contract")
-    original = (checkpoint / "assets/sharpa58_q01q99/norm_stats.json").read_bytes()
+    original = (checkpoint / f"assets/sharpa58_{manifest['normalization']}/norm_stats.json").read_bytes()
     if original != (checkpoint / "assets/sharpa/norm_stats.json").read_bytes():
         raise ValueError("Workbench normalization differs from training")
     norms = json.loads(original)["norm_stats"]

@@ -72,25 +72,33 @@ def build(settings, resume=False, checkpoint=None):
         bbox_camera=settings.get("bbox_camera", "right_wrist_color"),
         bbox_spatial_augmentation=settings.get("bbox_spatial_augmentation", False),
     )
-    identifier = "sharpa58_q01q99"
     if checkpoint:
         asset_root = Path(checkpoint) / "assets"
         manifest = json.loads((Path(checkpoint) / "training_manifest.json").read_text())
+        normalization = manifest.get("normalization", settings.get("normalization", "q01q99"))
+        if normalization not in ("q01q99", "minmax"):
+            raise ValueError(f"Unsupported normalization: {normalization}")
+        identifier = f"sharpa58_{normalization}"
         visual_policy = manifest.get("dataset", {}).get("visual_preprocessing", {})
     else:
+        normalization = settings.get("normalization", "q01q99")
+        if normalization not in ("q01q99", "minmax"):
+            raise ValueError(f"Unsupported normalization: {normalization}")
+        identifier = f"sharpa58_{normalization}"
+        lo_key, hi_key = ("min", "max") if normalization == "minmax" else ("q01", "q99")
         meta_path = Path(settings["dataset"]) / "metadata.json"
         metadata = json.loads(meta_path.read_text()) if meta_path.exists() else {}
         visual_policy = metadata.get("visual_preprocessing", {})
         source = Path(settings["dataset"]) / "stats.json"
         raw = json.loads(source.read_text())
         digest = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
-        asset_root = Path(settings["output"]).parent / ".assets" / digest
+        asset_root = Path(settings["output"]).parent / ".assets" / f"{digest}_{normalization}"
         stats = {
             k: normalize.NormStats(
                 mean=np.asarray(v["mean"], dtype=np.float32),
                 std=np.asarray(v["std"], dtype=np.float32),
-                q01=np.asarray(v["q01"], dtype=np.float32),
-                q99=np.asarray(v["q99"], dtype=np.float32),
+                q01=np.asarray(v[lo_key], dtype=np.float32),
+                q99=np.asarray(v[hi_key], dtype=np.float32),
             )
             for k, v in raw.items()
         }
@@ -132,7 +140,7 @@ def build(settings, resume=False, checkpoint=None):
             "robot": "tianji-sharpa",
             "action_dim": 58,
             "action_mode": "absolute_joint",
-            "normalization": "q01q99",
+            "normalization": normalization,
             "rtc_max_delay": 10,
             "tail": "repeat_last_mask_global_valid_mean",
             "visual_preprocessing": visual_policy,
