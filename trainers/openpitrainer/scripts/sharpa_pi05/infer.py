@@ -12,12 +12,16 @@ from model import SharpaConfig
 from openpi.policies.policy_config import create_trained_policy
 
 
-def load_policy(checkpoint):
+def load_policy(checkpoint, *, install_realtime=False, sample_kwargs=None):
     checkpoint = Path(checkpoint).resolve()
     manifest = json.loads((checkpoint / "training_manifest.json").read_text())
+    if install_realtime:
+        from openpi.models.pi0_realtime import install_realtime_patch
+
+        install_realtime_patch()
     config = build(manifest["settings"], checkpoint=checkpoint)
     config = dataclasses.replace(config, model=SharpaConfig(**manifest["model"]))
-    return create_trained_policy(config, checkpoint)
+    return create_trained_policy(config, checkpoint, sample_kwargs=sample_kwargs)
 
 
 if __name__ == "__main__":

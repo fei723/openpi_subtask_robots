@@ -180,6 +180,8 @@ def realtime_sample_actions(
     *,
     num_steps: int = 10,
     noise: Optional[jax.Array] = None,
+    action_prefix: Optional[jax.Array] = None,
+    prefix_length: int = 0,
     prev_action_chunk: Optional[jax.Array] = None,
     prefix_attention_start: int = 0,
     prefix_attention_horizon: Optional[int] = None,
@@ -226,10 +228,16 @@ def realtime_sample_actions(
     if rtc_sample_mode in ("off", "none", "disabled", "disable"):
         prev_action_chunk = None
 
-    # Backward-compat fast path: behave exactly like the original.
+    # Backward-compat fast path: behave exactly like the original, including trained-RTC prefixes.
     if prev_action_chunk is None:
         return _pi0_original_sample_actions(
-            self, rng, observation, num_steps=num_steps, noise=noise,
+            self,
+            rng,
+            observation,
+            num_steps=num_steps,
+            noise=noise,
+            action_prefix=action_prefix,
+            prefix_length=prefix_length,
             return_prefix_features=return_prefix_features,
         )
 

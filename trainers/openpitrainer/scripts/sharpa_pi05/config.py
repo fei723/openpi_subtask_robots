@@ -16,6 +16,10 @@ from epoch_schedule import EpochCosineDecaySchedule
 from prepare import CAMERAS, DIM
 from visual_preprocessing import transform_images
 
+PI05_CONTRACT_VERSION = "pi05_sharpa_v1.0"
+STATE_CLIP_RANGE = (-1.0, 1.0)
+DEFAULT_BBOX_LOSS_WEIGHT = 0.003
+
 
 @dataclasses.dataclass(frozen=True)
 class Inputs(transforms.DataTransformFn):
@@ -137,10 +141,12 @@ def build(settings, resume=False, checkpoint=None):
         resume=resume,
         output_dir=settings["output"],
         policy_metadata={
+            "contract_version": PI05_CONTRACT_VERSION,
             "robot": "tianji-sharpa",
             "action_dim": 58,
             "action_mode": "absolute_joint",
             "normalization": normalization,
+            "state_clip_range": list(STATE_CLIP_RANGE),
             "rtc_max_delay": 10,
             "tail": "repeat_last_mask_global_valid_mean",
             "visual_preprocessing": visual_policy,

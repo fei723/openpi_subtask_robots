@@ -29,10 +29,59 @@ def vectors(table, key, width):
     return array
 
 
-def prepare(sources, output, *, selections=None, quality=None, collection=None, prompt_overrides=None):
+def compute_stats_diagnostics(stats, state_array, action_array, *, narrow_band_rad=0.05):
+    """Audit q01/q99 tails, minmax compression ratios, and narrow-band joints."""
+    diagnostics = {}
+    for name, array in (("state", state_array), ("actions", action_array)):
+        raw = stats[name]
+        q01 = np.asarray(raw["q01"], dtype=np.float64)
+        q99 = np.asarray(raw["q99"], dtype=np.float64)
+        vmin = np.asarray(raw["min"], dtype=np.float64)
+        vmax = np.asarray(raw["max"], dtype=np.float64)
+        q_span = q99 - q01
+        mm_span = vmax - vmin
+        qnorm = (array.astype(np.float64) - q01) / (q_span + 1e-6) * 2.0 - 1.0
+        abs_qnorm = np.abs(qnorm)
+        ratios = np.where(q_span >= 1e-6, mm_span / np.maximum(q_span, 1e-6), 1.0)
+        order = np.argsort(ratios)[::-1][:5]
+        diagnostics[name] = {
+            "count": int(len(array)),
+            "max_abs_qnorm": float(np.max(abs_qnorm)) if len(array) else 0.0,
+            "out_of_unit_frame_rate": float(np.mean(np.any(abs_qnorm > 1.0, axis=1))) if len(array) else 0.0,
+            "below_minus_one_frame_rate": float(np.mean(np.any(qnorm < -1.0, axis=1))) if len(array) else 0.0,
+            "max_minmax_to_q98_ratio": float(np.max(ratios)),
+            "narrow_band_dims": [int(i) for i in np.flatnonzero(q_span < narrow_band_rad)],
+            "top_span_ratio_dims": [
+                {
+                    "dim": int(i),
+                    "ratio": round(float(ratios[i]), 3),
+                    "q98_span": round(float(q_span[i]), 6),
+                    "minmax_span": round(float(mm_span[i]), 6),
+                }
+                for i in order
+            ],
+        }
+    return diagnostics
+
+
+def prepare(
+    sources,
+    output,
+    *,
+    selections=None,
+    quality=None,
+    collection=None,
+    prompt_overrides=None,
+    val_ratio=0.0,
+    split_seed=42,
+):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
+    if not 0.0 <= float(val_ratio) < 1.0:
+        raise ValueError(f"val_ratio must be in [0, 1), got {val_ratio}")
+    val_ratio = float(val_ratio)
+    split_seed = int(split_seed)
     output = Path(output)
     if output.exists():
         raise FileExistsError(f"Refusing to overwrite prepared dataset: {output}")
@@ -174,30 +223,64 @@ def prepare(sources, output, *, selections=None, quality=None, collection=None, 
         )
     output.mkdir(parents=True)
     arrays = {key: np.concatenate(parts) for key, parts in arrays.items()}
-    anchors = np.flatnonzero(arrays["obs_valid"] & arrays["action_valid"])
-    if not len(anchors):
-        raise ValueError("No valid training observations/targets")
-    np.save(output / "anchors.npy", anchors)
+    all_valid = arrays["obs_valid"] & arrays["action_valid"]
+    split_info = None
+    if val_ratio > 0.0:
+        if len(episodes) < 2:
+            raise ValueError("Episode-level validation split requires at least 2 episodes")
+        num_val = min(len(episodes) - 1, max(1, int(round(len(episodes) * val_ratio))))
+        perm = np.random.default_rng(split_seed).permutation(len(episodes)).tolist()
+        val_ep_ids = sorted(perm[:num_val])
+        train_ep_ids = sorted(perm[num_val:])
+        train_ep_set = set(train_ep_ids)
+        train_frame_mask = np.isin(arrays["episode"], list(train_ep_set))
+        val_frame_mask = ~train_frame_mask
+        anchors = np.flatnonzero(all_valid & train_frame_mask)
+        val_anchors = np.flatnonzero(all_valid & val_frame_mask)
+        if not len(anchors) or not len(val_anchors):
+            raise ValueError("Train/val episode split produced an empty anchor set")
+        np.save(output / "anchors.npy", anchors)
+        np.save(output / "val_anchors.npy", val_anchors)
+        split_info = {
+            "mode": "episode_level_random",
+            "seed": split_seed,
+            "val_ratio": val_ratio,
+            "train_episodes": train_ep_ids,
+            "val_episodes": val_ep_ids,
+            "train_anchors": int(len(anchors)),
+            "val_anchors": int(len(val_anchors)),
+        }
+        (output / "split.json").write_text(json.dumps(split_info, indent=2) + "\n")
+    else:
+        train_frame_mask = np.ones(offset, dtype=bool)
+        anchors = np.flatnonzero(all_valid)
+        if not len(anchors):
+            raise ValueError("No valid training observations/targets")
+        np.save(output / "anchors.npy", anchors)
     stats = {}
+    stat_arrays = {}
     for key, array in arrays.items():
         np.save(output / (key + ".npy"), array)
         if key in ("state", "actions"):
-            array = array[arrays["obs_valid" if key == "state" else "action_valid"]]
-            # Exact quantiles over all original frames, per physical dimension.
+            mask = arrays["obs_valid" if key == "state" else "action_valid"] & train_frame_mask
+            selected_array = array[mask]
+            stat_arrays[key] = selected_array
+            # Exact quantiles over all original training-split frames, per physical dimension.
             # Do not duplicate tail padding or reweight frames by chunk membership.
             q01, q99 = np.stack(
-                [np.quantile(array[:, i], [0.01, 0.99], method="linear") for i in range(DIM)],
+                [np.quantile(selected_array[:, i], [0.01, 0.99], method="linear") for i in range(DIM)],
                 axis=1,
             )
             stats[key] = {
                 "q01": q01.tolist(),
                 "q99": q99.tolist(),
-                "min": array.min(0).tolist(),
-                "max": array.max(0).tolist(),
-                "mean": array.mean(0, dtype=np.float64).tolist(),
-                "std": array.std(0, dtype=np.float64).tolist(),
-                "count": len(array),
+                "min": selected_array.min(0).tolist(),
+                "max": selected_array.max(0).tolist(),
+                "mean": selected_array.mean(0, dtype=np.float64).tolist(),
+                "std": selected_array.std(0, dtype=np.float64).tolist(),
+                "count": len(selected_array),
             }
+    diagnostics = compute_stats_diagnostics(stats, stat_arrays["state"], stat_arrays["actions"])
     metadata = {
         "version": 1,
         "frames": offset,
@@ -208,10 +291,12 @@ def prepare(sources, output, *, selections=None, quality=None, collection=None, 
         "action_dim": DIM,
         "action_mode": "absolute_joint",
         "normalization": "q01q99",
+        "state_clip_range": [-1.0, 1.0],
         "sources": [str(Path(s).resolve()) for s in sources],
         "collection": collection,
         "prompt_overrides": prompt_overrides or {},
         "anchors": len(anchors),
+        **({"split": split_info} if split_info is not None else {}),
         "invalid_observation_frames": int((~arrays["obs_valid"]).sum()),
         "invalid_action_frames": int((~arrays["action_valid"]).sum()),
         "quality_policy": "Selected recordings only; field-specific source clocks; contiguous valid action prefixes, padding excluded; no frame splicing",
@@ -220,6 +305,7 @@ def prepare(sources, output, *, selections=None, quality=None, collection=None, 
     }
     (output / "metadata.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2))
     (output / "stats.json").write_text(json.dumps(stats, indent=2))
+    (output / "diagnostics.json").write_text(json.dumps(diagnostics, indent=2) + "\n")
     print(
         json.dumps(
             {
@@ -227,6 +313,8 @@ def prepare(sources, output, *, selections=None, quality=None, collection=None, 
                 "frames": offset,
                 "episodes": len(episodes),
                 "min_episode_length": min(e["end"] - e["start"] for e in episodes),
+                "train_anchors": len(anchors),
+                **({"val_anchors": split_info["val_anchors"]} if split_info is not None else {}),
             }
         ),
         flush=True,
@@ -237,5 +325,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sources", nargs="+", required=True)
     parser.add_argument("--output", required=True)
+    parser.add_argument("--val-ratio", type=float, default=0.0, help="Optional episode-level held-out validation ratio in [0, 1)")
+    parser.add_argument("--split-seed", type=int, default=42, help="Deterministic seed for episode-level train/val split")
     args = parser.parse_args()
-    prepare(args.sources, args.output)
+    prepare(args.sources, args.output, val_ratio=args.val_ratio, split_seed=args.split_seed)

@@ -159,8 +159,9 @@ def preprocess_observation(
 
     batch_shape = observation.state.shape[:-1]
 
+    cam_rngs = jax.random.split(rng, len(image_keys)) if train else (None,) * len(image_keys)
     out_images = {}
-    for key in image_keys:
+    for key, cam_rng in zip(image_keys, cam_rngs, strict=True):
         image = observation.images[key]
         if image.shape[1:3] != image_resolution:
             logger.info(f"Resizing image {key} from {image.shape[1:3]} to {image_resolution}")
@@ -181,7 +182,7 @@ def preprocess_observation(
             transforms += [
                 augmax.ColorJitter(brightness=0.3, contrast=0.4, saturation=0.5),
             ]
-            sub_rngs = jax.random.split(rng, image.shape[0])
+            sub_rngs = jax.random.split(cam_rng, image.shape[0])
             image = jax.vmap(augmax.Chain(*transforms))(sub_rngs, image)
 
             # Back to [-1, 1].

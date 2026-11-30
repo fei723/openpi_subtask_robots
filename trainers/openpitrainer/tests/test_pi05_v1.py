@@ -1,0 +1,667 @@
+"""Comprehensive CPU tests for the frozen PI0.5-Sharpa v1.0 contract."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from action_postprocess import (
+    ARM_SLICE_INDICES,
+    HAND_SLICE_INDICES,
+    Joint58Postprocessor,
+    Joint58RTCQueue,
+    PostprocessConfig,
+    soft_limits_from_stats,
+)
+from archive import archive_checkpoint
+from bbox import HEAD_CAMERA, encode_bbox_queries, load_bbox_targets
+from config import DEFAULT_BBOX_LOSS_WEIGHT, PI05_CONTRACT_VERSION
+from dataset import SharpaDataset
+from dlc_launch import build_plan
+from eval_pi05 import evaluate_policy
+from model import SharpaConfig, SharpaObservation
+from openpi.models import model as base_model
+from openpi.models import pi0, pi0_realtime
+from openpi.models.tokenizer import PaligemmaTokenizer
+from pi05_rxmotion import Pi05Joint58Client
+from prepare import CAMERAS, FIELDS, prepare
+from serve_pi05 import Pi05SharpaPolicy, warmup_policy
+from test_data_pipeline import make_source
+from train import vendor_module
+from validate_data import validate
+
+
+def test_tokenizer_clips_state_to_unit_interval_eliminating_minus_one():
+    tokenizer = PaligemmaTokenizer(512)
+    state = np.linspace(-3.5, 3.5, 58, dtype=np.float32)
+    state[0] = -10.0
+    state[1] = -1.0001
+    state[2] = -1.0
+    state[55] = 1.0
+    state[56] = 1.0001
+    state[57] = 10.0
+    tokens, mask = tokenizer.tokenize("Open the tube cap", state)
+    decoded = tokenizer._tokenizer.decode(tokens[mask].tolist())
+    assert " -1" not in decoded and "State: -1" not in decoded
+    state_part = decoded.split("State: ")[1].split(";")[0]
+    bins = [int(x) for x in state_part.split()]
+    assert len(bins) == 58
+    assert min(bins) == 0 and max(bins) == 255
+    assert bins[0] == 0 and bins[1] == 0 and bins[2] == 0
+    assert bins[55] == 255 and bins[56] == 255 and bins[57] == 255
+
+
+def test_preprocess_observation_uses_independent_rng_per_camera():
+    img = jnp.broadcast_to(jnp.linspace(-0.4, 0.4, 32, dtype=jnp.float32)[None, :, None, None], (2, 32, 32, 3))
+    obs = base_model.Observation(
+        images={
+            "base_0_rgb": img,
+            "left_wrist_0_rgb": img,
+            "right_wrist_0_rgb": img,
+        },
+        image_masks={
+            "base_0_rgb": jnp.ones((2,), dtype=jnp.bool_),
+            "left_wrist_0_rgb": jnp.ones((2,), dtype=jnp.bool_),
+            "right_wrist_0_rgb": jnp.ones((2,), dtype=jnp.bool_),
+        },
+        state=jnp.zeros((2, 58), dtype=jnp.float32),
+    )
+    out = base_model.preprocess_observation(
+        jax.random.key(7),
+        obs,
+        train=True,
+        image_resolution=(32, 32),
+        spatial_augmentation_excluded=("base_0_rgb",),
+    )
+    left = np.asarray(out.images["left_wrist_0_rgb"])
+    right = np.asarray(out.images["right_wrist_0_rgb"])
+    base = np.asarray(out.images["base_0_rgb"])
+    assert not np.allclose(left, right), "Wrist cameras must receive independent ColorJitter RNGs"
+    assert not np.allclose(base, left), "Head and wrist cameras must receive independent ColorJitter RNGs"
+
+
+def test_affordance_only_train_step_calls_compute_loss_with_metrics():
+    from flax import nnx
+    from openpi.training import config as native_config, optimizer
+    from openpi.training.utils import TrainState
+
+    class AffordanceOnlyModel(base_model.BaseModel):
+        def __init__(self):
+            super().__init__(58, 4, 32)
+            self.w = nnx.Linear(58, 58, rngs=nnx.Rngs(0))
+
+        def compute_loss(self, rng, obs, actions, *, train=False):
+            raise AssertionError("Affordance-only runs must call compute_loss_with_metrics")
+
+        def compute_loss_with_metrics(self, rng, obs, actions, *, train=False):
+            pred = self.w(obs.state)[:, None, :]
+            action_loss = jnp.mean((pred - actions) ** 2)
+            return action_loss + 0.003 * jnp.asarray(2.0), {
+                "loss_action": action_loss,
+                "affordance_ce": jnp.asarray(2.0),
+                "affordance_token_accuracy": jnp.asarray(0.5),
+                "affordance_points": jnp.asarray(1.0),
+            }
+
+        def sample_actions(self, rng, obs, **kwargs):
+            return jnp.zeros((obs.state.shape[0], 4, 58))
+
+    net = AffordanceOnlyModel()
+    cfg = native_config.TrainConfig(
+        name="aff",
+        exp_name="aff",
+        model=SharpaConfig(bbox_loss_weight=0.0, affordance_loss_weight=0.003),
+        freeze_filter=nnx.Nothing,
+    )
+    params = nnx.state(net)
+    tx = optimizer.create_optimizer(cfg.optimizer, cfg.lr_schedule)
+    state = TrainState(
+        step=jnp.int32(0),
+        params=params,
+        model_def=nnx.graphdef(net),
+        tx=tx,
+        opt_state=tx.init(params),
+        ema_decay=0.99,
+        ema_params=params,
+    )
+    batch = (
+        SharpaObservation(images={}, image_masks={}, state=jnp.ones((2, 58)), action_valid=jnp.ones((2, 4), bool)),
+        jnp.zeros((2, 4, 58)),
+    )
+    vendor = vendor_module()
+    _, info = vendor.train_step(cfg, jax.random.key(0), state, batch)
+    assert "loss_action" in info and "affordance_ce" in info and "affordance_points" in info
+    assert np.isclose(float(info["affordance_ce"]), 2.0)
+
+
+def test_realtime_patch_supports_trained_guided_and_off_rtc(monkeypatch):
+    from flax import nnx
+
+    original_siglip = pi0._siglip.Module
+
+    def tiny_siglip(*args, **kwargs):
+        kwargs.update(variant=None, width=32, depth=1, mlp_dim=64, num_heads=2, patch_size=(32, 32))
+        return original_siglip(*args, **kwargs)
+
+    monkeypatch.setattr(pi0._siglip, "Module", tiny_siglip)
+    pi0_realtime.install_realtime_patch()
+    config = SharpaConfig(
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        action_horizon=8,
+        max_token_len=16,
+        dtype="float32",
+        train_time_rtc_max_delay=4,
+    )
+    model = config.create(jax.random.key(0))
+    obs = config.fake_obs()
+
+    # 1) RTC off
+    out_off = nnx.jit(lambda m: m.sample_actions(jax.random.key(1), obs, num_steps=2))(model)
+    assert out_off.shape == (1, 8, 58) and bool(jnp.isfinite(out_off).all())
+
+    # 2) Trained RTC (action_prefix + prefix_length passed cleanly through realtime patch)
+    prefix = jnp.full((1, 8, 58), 0.25, dtype=jnp.float32)
+    out_trained = nnx.jit(
+        lambda m: m.sample_actions(
+            jax.random.key(2), obs, num_steps=2, action_prefix=prefix, prefix_length=3
+        )
+    )(model)
+    assert out_trained.shape == (1, 8, 58) and bool(jnp.isfinite(out_trained).all())
+    np.testing.assert_allclose(np.asarray(out_trained[0, :3]), 0.25, atol=1e-6)
+
+    # 3) Guided RTC (prev_action_chunk + guidance mode)
+    out_guided = nnx.jit(
+        lambda m: m.sample_actions(
+            jax.random.key(3),
+            obs,
+            num_steps=2,
+            prev_action_chunk=prefix,
+            prefix_attention_start=2,
+            prefix_attention_horizon=5,
+            prefix_attention_schedule="exp",
+            max_guidance_weight=5.0,
+            rtc_sample_mode="guidance",
+        )
+    )(model)
+    assert out_guided.shape == (1, 8, 58) and bool(jnp.isfinite(out_guided).all())
+
+
+def test_prepare_val_split_diagnostics_and_validate_no_leakage(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENPI_VIDEO_BACKEND", "pyav")
+    src = tmp_path / "src"
+    make_source(src, lengths=(4, 5, 6))
+    out = tmp_path / "prepared"
+    prepare([str(src)], out, val_ratio=0.34, split_seed=7)
+
+    split = json.loads((out / "split.json").read_text())
+    assert len(split["val_episodes"]) == 1
+    assert len(split["train_episodes"]) == 2
+    assert set(split["train_episodes"]).isdisjoint(set(split["val_episodes"]))
+
+    train_ds = SharpaDataset(out, split="train")
+    val_ds = SharpaDataset(out, split="val")
+    all_ds = SharpaDataset(out, split="all")
+    assert len(train_ds) + len(val_ds) == len(all_ds) == 15
+    assert np.intersect1d(train_ds.anchors, val_ds.anchors).size == 0
+
+    # Stats must be computed strictly over training-split frames
+    stats = json.loads((out / "stats.json").read_text())
+    assert stats["state"]["count"] == len(train_ds)
+    assert (out / "diagnostics.json").is_file()
+
+    report = validate(out, decode=True)
+    assert report["training_anchors"] == len(train_ds)
+    assert report["validation_anchors"] == len(val_ds)
+    assert report["diagnostics"]["state"]["count"] == len(train_ds)
+    assert "max_minmax_to_q98_ratio" in report["diagnostics"]["actions"]
+
+
+def test_generic_bbox_v8_multi_source_and_query_encoding(tmp_path):
+    src_a = tmp_path / "batch_a"
+    src_b = tmp_path / "batch_b"
+    for src in (src_a, src_b):
+        (src / "meta").mkdir(parents=True)
+        (src / "meta/info.json").write_text(
+            json.dumps({"features": {f"observation.images.{HEAD_CAMERA}": {"shape": [720, 1280, 3]}}})
+        )
+    (tmp_path / "metadata.json").write_text(
+        json.dumps(
+            {
+                "sources": [str(src_a), str(src_b)],
+                "frames": 4,
+                "episodes": [
+                    {"source": str(src_a), "source_episode": 0, "start": 0, "end": 2},
+                    {"source": str(src_b), "source_episode": 0, "start": 2, "end": 4},
+                ],
+            }
+        )
+    )
+    np.save(tmp_path / "anchors.npy", [0, 1, 2, 3])
+    ann = tmp_path / "generic_bbox.json"
+    ann.write_text(
+        json.dumps(
+            {
+                "version": "generic_v1",
+                "dataset_ids": ["batch_a", "batch_b"],
+                "camera": HEAD_CAMERA,
+                "image_size": [1280, 720],
+                "coordinate_space": "full_image_xyxy_pixels",
+                "targets": [
+                    {"name": "target_tube", "kind": "box", "query": "Locate the target tube in the head image."},
+                    {"name": "grasp_pt", "kind": "point", "query": "Locate the grasp point in the head image."},
+                ],
+                "annotations": [
+                    {"dataset_id": "batch_a", "episode_index": 0, "frame_index": 1, "target_tube": [0, 0, 1280, 720]},
+                    {"dataset_id": "batch_b", "episode_index": 0, "frame_index": 0, "grasp_pt": [640, 360]},
+                ],
+            }
+        )
+    )
+    targets, summary = load_bbox_targets(tmp_path, ann)
+    assert targets.shape == (4, 2, 4)
+    np.testing.assert_array_equal(targets[1, 0], [224, 0, 800, 1023])
+    np.testing.assert_array_equal(targets[2, 1], [512, 512, -1, -1])
+    assert summary["query_coord_counts"] == [4, 2]
+    assert summary["labeled_anchors"] == 2
+    token_ids = encode_bbox_queries(summary["version"], queries=summary["queries"])
+    assert len(token_ids) == 2 and all(len(ids) > 0 for ids in token_ids)
+
+
+def test_action_postprocess_safety_and_rtc_prefix_invariance():
+    # 1) Serial mode: blending + limits + velocity clamping
+    stats = {
+        "actions": {
+            "min": np.full(58, -1.0).tolist(),
+            "max": np.full(58, 1.0).tolist(),
+        }
+    }
+    lo, hi = soft_limits_from_stats(stats, margin_rad=0.1)
+    cfg = PostprocessConfig(
+        control_hz=30.0,
+        max_arm_speed_rad_s=0.9,
+        max_hand_speed_rad_s=3.0,
+        blend_duration_s=0.1,
+        joint_min=lo,
+        joint_max=hi,
+    )
+    pp = Joint58Postprocessor(cfg)
+    anchor = np.zeros(58, dtype=np.float32)
+    raw = np.full((50, 58), 2.0, dtype=np.float32)
+    out, tel = pp.process_chunk(raw, anchor_state=anchor, prefix_length=0, apply_blend=True)
+    assert tel["blended_steps"] == 3
+    assert tel["limit_clipped_dims"] > 0
+    assert tel["rate_limited_steps"] > 0
+    assert float(np.max(out)) <= 1.1 + 1e-5
+    diffs = np.abs(np.diff(np.vstack([anchor[None], out]), axis=0))
+    assert float(np.max(diffs[:, ARM_SLICE_INDICES])) <= 0.9 / 30.0 + 1e-5
+    assert float(np.max(diffs[:, HAND_SLICE_INDICES])) <= 3.0 / 30.0 + 1e-5
+
+    # 2) Trained RTC mode: committed prefix MUST be bit-identical even if outside limits,
+    #    and continuation ramps smoothly back without instantaneous jumps.
+    raw_rtc = np.full((50, 58), 0.5, dtype=np.float32)
+    raw_rtc[:4] = 1.8  # Deliberately outside soft limits to prove prefix protection
+    out_rtc, tel_rtc = pp.process_chunk(raw_rtc, anchor_state=anchor, prefix_length=4, apply_blend=True)
+    assert tel_rtc["blended_steps"] == 0
+    assert tel_rtc["prefix_preserved"] is True
+    np.testing.assert_array_equal(out_rtc[:4], raw_rtc[:4])
+    rtc_diffs = np.abs(np.diff(out_rtc[3:], axis=0))
+    assert float(np.max(rtc_diffs[:, ARM_SLICE_INDICES])) <= 0.9 / 30.0 + 1e-5
+    assert float(np.max(out_rtc[-1])) <= 1.1 + 1e-5
+
+    # And when committed prefix is inside soft limits while tail exceeds limits, tail stays <= 1.1
+    raw_rtc_in = np.full((50, 58), 2.0, dtype=np.float32)
+    raw_rtc_in[:4] = 0.9
+    out_rtc_in, tel_rtc_in = pp.process_chunk(raw_rtc_in, anchor_state=anchor, prefix_length=4, apply_blend=True)
+    np.testing.assert_array_equal(out_rtc_in[:4], raw_rtc_in[:4])
+    assert tel_rtc_in["limit_clipped_dims"] > 0
+    assert float(np.max(out_rtc_in[4:])) <= 1.1 + 1e-5
+
+    # 3) Reject large jump guard
+    strict = Joint58Postprocessor(
+        PostprocessConfig(max_initial_jump_arm_rad=0.2, reject_large_jump=True)
+    )
+    with pytest.raises(ValueError, match="Initial arm joint jump"):
+        strict.process_chunk(np.full((50, 58), 0.5, dtype=np.float32), anchor_state=anchor)
+
+    # 4) Joint58RTCQueue H=50 committed prefix sampling
+    q = Joint58RTCQueue(hz=30.0, horizon=50, action_dim=58)
+    chunk = np.arange(50 * 58, dtype=np.float32).reshape(50, 58)
+    t0 = 1_000_000_000
+    assert q.accept(chunk, anchor_ns=t0, delay=0, now_ns=t0)
+    assert q.remaining_actions(t0) == 50
+    t_query = t0 + round(8 * 1e9 / 30.0)
+    pref = q.prefix(t_query, delay=6)
+    np.testing.assert_array_equal(pref, chunk[8:14])
+    # Late arrival after cutover must be rejected
+    assert not q.accept(chunk, anchor_ns=t0, delay=2, now_ns=t0 + round(5 * 1e9 / 30.0))
+
+
+def test_serve_pi05_3rgb_washcrop_rtc_modes_and_rxmotion_client():
+    class FakeBackend:
+        def __init__(self):
+            self.last_inputs = None
+
+        def infer(self, inputs):
+            self.last_inputs = inputs
+            out = np.zeros((50, 58), dtype=np.float32) + 0.1
+            if "action_prefix" in inputs and inputs.get("prefix_length", 0) > 0:
+                n = int(inputs["prefix_length"])
+                out[:n] = inputs["action_prefix"][:n] + 1e-6  # simulate tiny fp32 roundtrip
+            elif "prev_action_chunk" in inputs:
+                out[:4] = inputs["prev_action_chunk"][:4]
+            return {"actions": out, "policy_timing": {"infer_ms": 1.0}}
+
+    # Full 3-RGB manifest (openbag / t03-clean3rgb / v3-task4)
+    manifest_3rgb = {
+        "contract_version": PI05_CONTRACT_VERSION,
+        "normalization": "q01q99",
+        "state_clip_range": [-1.0, 1.0],
+        "model": {"action_horizon": 50, "action_dim": 58, "train_time_rtc_max_delay": 10},
+        "dataset": {"fps": 30, "tasks": ["Open the bag"], "visual_preprocessing": {}},
+    }
+    backend = FakeBackend()
+    server = Pi05SharpaPolicy(backend, manifest_3rgb, rtc_mode="trained", allow_mode_override=True)
+    assert server.cameras == CAMERAS
+    assert server.metadata["rgb_views"] == list(CAMERAS)
+    assert server.metadata["rtc"]["mode"] == "trained"
+    assert warmup_policy(server)["actions"].shape == (50, 58)
+
+    # Trained RTC prefix exact snapping
+    imgs = {c: np.zeros((64, 64, 3), dtype=np.uint8) for c in CAMERAS}
+    prefix = np.linspace(-0.5, 0.5, 4 * 58, dtype=np.float32).reshape(4, 58)
+    res_trained = server.infer(
+        {"images": imgs, "state": np.zeros(58, np.float32), "rtc/action_prefix": prefix, "rtc/inference_delay": 4}
+    )
+    np.testing.assert_array_equal(res_trained["actions"][:4], prefix)
+    assert res_trained["prefix_length"] == 4
+
+    # Guided RTC routing
+    prev = np.full((50, 58), 0.3, dtype=np.float32)
+    res_guided = server.infer(
+        {
+            "images": imgs,
+            "state": np.zeros(58, np.float32),
+            "rtc_mode": "guided",
+            "prev_action_chunk": prev,
+            "prefix_attention_start": 4,
+            "prefix_attention_horizon": 12,
+        }
+    )
+    assert backend.last_inputs["rtc_sample_mode"] == "guidance"
+    assert res_guided["rtc_mode"] == "guided"
+
+    # Generic RxMotion 3-RGB client roundtrip
+    cfg_3rgb = json.loads(
+        (Path(__file__).resolve().parents[1] / "scripts/sharpa_pi05/pi05_rxmotion_3rgb.json").read_text()
+    )
+    client = Pi05Joint58Client(cfg_3rgb, mode="joint")
+    client.validate_metadata(server.metadata, fps=30)
+    snapshot = {
+        "left_arm": np.zeros(7, np.float32),
+        "left_hand": np.zeros(22, np.float32),
+        "right_arm": np.zeros(7, np.float32),
+        "right_hand": np.zeros(22, np.float32),
+        **imgs,
+        "rtc/action_prefix": prefix,
+        "rtc/inference_delay": 4,
+    }
+    frames = client.infer(server, snapshot, "Open the bag")
+    assert len(frames) == 50
+    np.testing.assert_allclose(frames[0]["left_arm"], prefix[0, :7], atol=1e-6)
+
+    # 2-camera WashCrop manifest rejects 3-RGB client
+    manifest_2rgb = {
+        **manifest_3rgb,
+        "dataset": {
+            "fps": 30,
+            "tasks": ["Attach tip"],
+            "visual_preprocessing": {
+                "camera_masks": {"head_color": True, "left_wrist_color": False, "right_wrist_color": True},
+                "camera_crops": {
+                    "right_wrist_color": {"source_shape": [720, 1280, 3], "xywh": [0, 160, 500, 500]}
+                },
+            },
+        },
+    }
+    server_2rgb = Pi05SharpaPolicy(FakeBackend(), manifest_2rgb, rtc_mode="trained")
+    assert server_2rgb.cameras == ("head_color", "right_wrist_color")
+    assert warmup_policy(server_2rgb)["actions"].shape == (50, 58)
+    with pytest.raises(ValueError, match="rgb_views"):
+        client.validate_metadata(server_2rgb.metadata, fps=30)
+
+
+def test_archive_rolling_train_state_pruning(tmp_path):
+    def make_ckpt(step):
+        ckpt = tmp_path / "local" / str(step)
+        (ckpt / "params").mkdir(parents=True, exist_ok=True)
+        (ckpt / "train_state").mkdir(parents=True, exist_ok=True)
+        (ckpt / "params/_METADATA").write_text("{}")
+        (ckpt / "train_state/_METADATA").write_text("{}")
+        (ckpt / "training_manifest.json").write_text("{}")
+        (ckpt / "workbench.json").write_text("{}")
+        return ckpt
+
+    arc = tmp_path / "oss_latest"
+    archive_checkpoint(make_ckpt(10), arc, completed_step=10, steps_per_epoch=50, archive_train_state="latest")
+    assert (arc / "checkpoints/10/train_state/_METADATA").is_file()
+
+    summary20 = archive_checkpoint(
+        make_ckpt(20), arc, completed_step=20, steps_per_epoch=50, archive_train_state="latest"
+    )
+    assert summary20["pruned_train_state_steps"] == [10]
+    assert not (arc / "checkpoints/10/train_state").exists()
+    assert (arc / "checkpoints/10/params/_METADATA").is_file()
+    assert (arc / "checkpoints/20/train_state/_METADATA").is_file()
+    m10 = json.loads((arc / "checkpoints/10/archive_complete.json").read_text())
+    assert m10["train_state_archived"] is False and m10["train_state_pruned_by_step"] == 20
+
+    # 'all' retains every train_state; 'none' copies no train_state
+    arc_all = tmp_path / "oss_all"
+    archive_checkpoint(make_ckpt(10), arc_all, completed_step=10, steps_per_epoch=50, archive_train_state="all")
+    archive_checkpoint(make_ckpt(20), arc_all, completed_step=20, steps_per_epoch=50, archive_train_state="all")
+    assert (arc_all / "checkpoints/10/train_state/_METADATA").is_file()
+    assert (arc_all / "checkpoints/20/train_state/_METADATA").is_file()
+
+    arc_none = tmp_path / "oss_none"
+    archive_checkpoint(make_ckpt(10), arc_none, completed_step=10, steps_per_epoch=50, archive_train_state="none")
+    assert (arc_none / "checkpoints/10/params/_METADATA").is_file()
+    assert not (arc_none / "checkpoints/10/train_state").exists()
+
+
+def test_dlc_launch_v1_defaults(tmp_path):
+    ds = tmp_path / "prepared"
+    ds.mkdir()
+    for name in ("v1.mp4", "v2.mp4", "v3.mp4"):
+        (tmp_path / name).write_bytes(b"0" * 128)
+    n = 64
+    np.save(ds / "state.npy", np.zeros((n, 58), dtype=np.float32))
+    np.save(ds / "actions.npy", np.zeros((n, 58), dtype=np.float32))
+    np.save(ds / "timestamp.npy", np.arange(n, dtype=np.float64) / 30.0)
+    np.save(ds / "episode.npy", np.zeros(n, dtype=np.int32))
+    np.save(ds / "task.npy", np.zeros(n, dtype=np.int32))
+    np.save(ds / "anchors.npy", np.arange(n, dtype=np.int64))
+    np.save(ds / "target_end.npy", np.full(n, n, dtype=np.int64))
+    (ds / "metadata.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "frames": n,
+                "anchors": n,
+                "action_dim": 58,
+                "action_mode": "absolute_joint",
+                "fields": [list(x) for x in FIELDS],
+                "cameras": list(CAMERAS),
+                "sources": ["/mnt/data/zsh/data/TJ_sharpa/dummy"],
+                "tasks": ["dummy"],
+                "visual_preprocessing": {},
+                "episodes": [
+                    {
+                        "start": 0,
+                        "end": n,
+                        "fps": 30.0,
+                        "videos": {
+                            "head_color": {"path": str(tmp_path / "v1.mp4"), "offset": 0.0},
+                            "left_wrist_color": {"path": str(tmp_path / "v2.mp4"), "offset": 0.0},
+                            "right_wrist_color": {"path": str(tmp_path / "v3.mp4"), "offset": 0.0},
+                        },
+                    }
+                ],
+            }
+        )
+    )
+    (ds / "stats.json").write_text(
+        json.dumps(
+            {
+                k: {
+                    "mean": np.zeros(58).tolist(),
+                    "std": np.ones(58).tolist(),
+                    "q01": np.full(58, -1.0).tolist(),
+                    "q99": np.full(58, 1.0).tolist(),
+                    "min": np.full(58, -1.5).tolist(),
+                    "max": np.full(58, 1.5).tolist(),
+                }
+                for k in ("state", "actions")
+            }
+        )
+    )
+    plan = build_plan(
+        run_id="v1-default-test",
+        run_root=tmp_path / "runs/v1-default-test",
+        prepared_data=ds,
+        gpus=4,
+        batch_size=64,
+        epochs=1,
+    )
+    assert plan["contract_version"] == PI05_CONTRACT_VERSION
+    assert plan["normalization"] == "q01q99"
+    assert plan["state_clip_range"] == [-1.0, 1.0]
+    assert plan["archive_train_state"] == "latest"
+    assert plan["bbox_loss_weight"] == 0.0
+    assert DEFAULT_BBOX_LOSS_WEIGHT == 0.003
+
+
+def test_eval_pi05_open_loop_and_rtc_gate(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENPI_VIDEO_BACKEND", "pyav")
+    src = tmp_path / "src"
+    make_source(src, lengths=(20, 20, 20))
+    out = tmp_path / "prepared"
+    prepare([str(src)], out, val_ratio=0.34, split_seed=3)
+    val_ds = SharpaDataset(out, split="val")
+
+    class SmoothMockBackend:
+        def infer(self, inputs):
+            state = np.asarray(inputs["state"], dtype=np.float32)
+            chunk = np.repeat(state[None, :], 50, axis=0)
+            if "action_prefix" in inputs and inputs.get("prefix_length", 0) > 0:
+                n = int(inputs["prefix_length"])
+                chunk[:n] = inputs["action_prefix"][:n]
+                chunk[n:] = inputs["action_prefix"][n - 1]
+            elif "prev_action_chunk" in inputs:
+                chunk[:4] = inputs["prev_action_chunk"][:4]
+            return {"actions": chunk}
+
+    manifest = {
+        "contract_version": PI05_CONTRACT_VERSION,
+        "normalization": "q01q99",
+        "model": {"action_horizon": 50, "action_dim": 58, "train_time_rtc_max_delay": 10},
+        "dataset": {"fps": 10, "tasks": ["test task"], "visual_preprocessing": {}},
+    }
+    policy = Pi05SharpaPolicy(SmoothMockBackend(), manifest, rtc_mode="trained", allow_mode_override=True)
+    report = evaluate_policy(
+        policy,
+        val_ds,
+        max_samples=8,
+        rtc_delays=(0, 4, 8),
+        rtc_stride=4,
+        max_rtc_pairs=4,
+        compare_guided=True,
+    )
+    assert report["gate_passed"] is True
+    assert report["split"] == "val"
+    assert report["checks"]["trained_rtc_prefix_exact"] is True
+    assert report["rtc"]["4"]["prefix_max_abs_err_rad"] == 0.0
+    assert "cutover_arm_jump_guided_mean_rad" in report["rtc"]["4"]
+
+    # Failing threshold must trip gate_passed=False
+    failed = evaluate_policy(policy, val_ds, max_samples=4, rtc_delays=(0,), max_arm_mae_rad=1e-9)
+    assert failed["gate_passed"] is False
+    assert failed["checks"]["arm_mae_within_limit"] is False
+
+
+def test_v1_bundled_adapter_is_self_contained(tmp_path):
+    import dataclasses
+    import subprocess
+    import sys
+
+    from config import STATE_CLIP_RANGE, build
+    from openpi.shared import normalize
+    from train import write_deployment_metadata
+    from workbench_export import validate_workbench_export
+
+    ds = tmp_path / "data"
+    ds.mkdir()
+    raw = {
+        k: dict(
+            mean=np.zeros(58).tolist(),
+            std=np.ones(58).tolist(),
+            q01=np.full(58, -1.0).tolist(),
+            q99=np.full(58, 1.0).tolist(),
+        )
+        for k in ("state", "actions")
+    }
+    (ds / "stats.json").write_text(json.dumps(raw))
+    settings = dict(
+        dataset=str(ds),
+        output=str(tmp_path / "run"),
+        pretrained="/unused/base",
+        batch_size=2,
+        steps=2,
+        save_freq=1,
+        fsdp_devices=1,
+        workers=0,
+    )
+    cfg = build(settings)
+    norms = normalize.load(Path(cfg.data.assets.assets_dir) / cfg.data.assets.asset_id)
+    cp = tmp_path / "run/2"
+    cp.mkdir(parents=True)
+    normalize.save(cp / "assets/sharpa58_q01q99", norms)
+    manifest = dict(
+        version=1,
+        contract_version=PI05_CONTRACT_VERSION,
+        state_clip_range=list(STATE_CLIP_RANGE),
+        settings=settings,
+        model=dataclasses.asdict(cfg.model),
+        fields=FIELDS,
+        cameras=CAMERAS,
+        normalization="q01q99",
+        finetune="full_model",
+        loss="global_valid_action_elements",
+        optimizer=dataclasses.asdict(cfg.optimizer),
+        lr_schedule=dataclasses.asdict(cfg.lr_schedule),
+        ema_decay=0.99,
+        deployment_params="EMA",
+        dataset=dict(fps=30, sources=["/data/source"], frames=20, episodes=2),
+    )
+    write_deployment_metadata(cp, manifest)
+    validate_workbench_export(cp, 2)
+    wb = json.loads((cp / "workbench.json").read_text())
+    assert wb["contract_version"] == PI05_CONTRACT_VERSION
+    assert wb["state_clip_range"] == [-1.0, 1.0]
+    assert wb["serve_entrypoint"] == "adapter/serve_pi05.py"
+    assert (cp / "adapter/pi05_rxmotion_3rgb.json").is_file()
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import action_postprocess, serve_pi05, pi05_rxmotion, infer; "
+            "assert serve_pi05.PI05_CONTRACT_VERSION == 'pi05_sharpa_v1.0'",
+        ],
+        cwd=cp / "adapter",
+        check=True,
+    )

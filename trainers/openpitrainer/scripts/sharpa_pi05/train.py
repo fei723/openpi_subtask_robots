@@ -29,10 +29,11 @@ def write_deployment_metadata(checkpoint, manifest):
     adapter = checkpoint / "adapter"
     adapter.mkdir(exist_ok=True)
     for name in (
-        "bbox.py", "config.py", "model.py", "prepare.py", "dataset.py", "infer.py",
-        "epoch_schedule.py", "visual_preprocessing.py", "serve_washcrop.py",
-        "pi05_washcrop_rxmotion.py", "pi05_washcrop_rxmotion.json",
-        "pi05_task4_rightcrop_rxmotion.py",
+        "action_postprocess.py", "bbox.py", "config.py", "model.py", "prepare.py",
+        "dataset.py", "infer.py", "epoch_schedule.py", "visual_preprocessing.py",
+        "serve_pi05.py", "pi05_rxmotion.py", "pi05_rxmotion_3rgb.json",
+        "serve_washcrop.py", "pi05_washcrop_rxmotion.py",
+        "pi05_washcrop_rxmotion.json", "pi05_task4_rightcrop_rxmotion.py",
     ):
         shutil.copy2(Path(__file__).with_name(name), adapter / name)
     write_workbench_export(checkpoint, manifest)
@@ -43,7 +44,7 @@ def run(settings, resume):
     import numpy as np
     from checkpoint_io import initialize_checkpoint_dir, save_state, restore_state
     from bbox import LEGACY_QUERY_IDS, encode_bbox_queries, load_bbox_targets
-    from config import build
+    from config import DEFAULT_BBOX_LOSS_WEIGHT, PI05_CONTRACT_VERSION, STATE_CLIP_RANGE, build
     from dataset import install_loader
     from openpi.training import data_loader, sharding
     from epoch_schedule import epoch_at, data_cursor
@@ -56,16 +57,20 @@ def run(settings, resume):
     if any(not math.isfinite(value) or value < 0 for value in (minimum_checkpoint_ram, checkpoint_ram_wait)):
         raise ValueError("Checkpoint memory and wait limits must be finite and non-negative")
     annotations = settings.get("bbox_annotations")
-    weight = settings.get("bbox_loss_weight")
-    weight = (0.1 if annotations else 0.0) if weight is None else weight
-    if not math.isfinite(weight) or weight < 0 or (weight > 0 and not annotations):
-        raise ValueError("BBox weight must be finite and non-negative; positive weight requires annotations")
-    settings["bbox_loss_weight"] = weight
     point_weight = settings.get("affordance_loss_weight", 0.0)
     if not math.isfinite(point_weight) or point_weight < 0 or (point_weight and not annotations):
         raise ValueError("Affordance weight must be finite and non-negative and requires annotations")
     settings["affordance_loss_weight"] = point_weight
-    settings.setdefault("bbox_spatial_augmentation", True)
+    weight = settings.get("bbox_loss_weight")
+    weight = (DEFAULT_BBOX_LOSS_WEIGHT if (annotations and not point_weight) else 0.0) if weight is None else weight
+    if not math.isfinite(weight) or weight < 0 or (weight > 0 and not annotations):
+        raise ValueError("BBox weight must be finite and non-negative; positive weight requires annotations")
+    settings["bbox_loss_weight"] = weight
+    aux_active = bool(weight or point_weight)
+    if settings.get("bbox_spatial_augmentation") is None:
+        settings["bbox_spatial_augmentation"] = aux_active
+    else:
+        settings["bbox_spatial_augmentation"] = bool(settings["bbox_spatial_augmentation"])
     normalization = settings.get("normalization", "q01q99")
     if normalization not in ("q01q99", "minmax"):
         raise ValueError(f"Unsupported normalization: {normalization}")
@@ -74,7 +79,9 @@ def run(settings, resume):
     if weight or point_weight:
         bbox_targets, bbox_summary = load_bbox_targets(settings["dataset"], annotations)
         settings["bbox_annotation_sha256"] = bbox_summary["sha256"]
-        settings["bbox_query_token_ids"] = encode_bbox_queries(bbox_summary["version"])
+        settings["bbox_query_token_ids"] = encode_bbox_queries(
+            bbox_summary["version"], queries=bbox_summary.get("queries")
+        )
         settings["bbox_query_coord_counts"] = bbox_summary["query_coord_counts"]
         settings["bbox_camera"] = bbox_summary["camera"]
         if point_weight and 2 not in settings["bbox_query_coord_counts"]:
@@ -140,6 +147,8 @@ def run(settings, resume):
             raise FileNotFoundError("BBox resume requires the checkpoint's training manifest")
     manifest = {
         "version": 1,
+        "contract_version": PI05_CONTRACT_VERSION,
+        "state_clip_range": list(STATE_CLIP_RANGE),
         "settings": settings,
         "model": dataclasses.asdict(config.model),
         "fields": FIELDS,
@@ -262,10 +271,15 @@ def run(settings, resume):
             print(f"CHECKPOINT_COMMITTED step={step}", flush=True)
             if settings.get("archive"):
                 from archive import archive_checkpoint
-                archive_checkpoint(config.checkpoint_dir / str(step), settings["archive"],
-                                   completed_step=step, steps_per_epoch=plan["steps_per_epoch"],
-                                   resume_completed_epochs=settings.get("resume_completed_epochs", 0),
-                                   resume_completed_updates=settings.get("resume_completed_updates", 0))
+                archive_checkpoint(
+                    config.checkpoint_dir / str(step),
+                    settings["archive"],
+                    completed_step=step,
+                    steps_per_epoch=plan["steps_per_epoch"],
+                    resume_completed_epochs=settings.get("resume_completed_epochs", 0),
+                    resume_completed_updates=settings.get("resume_completed_updates", 0),
+                    archive_train_state=settings.get("archive_train_state", "latest"),
+                )
                 # Keep the final local checkpoint for deployment metadata. An
                 # archived intermediate save can release its tmpfs immediately.
                 for old in manager.all_steps():
@@ -300,10 +314,10 @@ if __name__ == "__main__":
     p.add_argument("--pretrained", required=True)
     p.add_argument("--output", required=True)
     p.add_argument("--bbox-annotations", help="Camera-specific box and optional 2D point annotation JSON")
-    p.add_argument("--bbox-loss-weight", type=float, help="Defaults to 0.1 with annotations, otherwise 0")
+    p.add_argument("--bbox-loss-weight", type=float, help="Defaults to 0.003 with annotations (unless affordance-only), otherwise 0")
     p.add_argument("--affordance-loss-weight", type=float, default=0.0)
-    p.add_argument("--bbox-spatial-augmentation", action=argparse.BooleanOptionalAction, default=True,
-                   help="Jointly apply RandomCrop/Resize/Rotate(+-5deg) to head image and BBox/point labels")
+    p.add_argument("--bbox-spatial-augmentation", action=argparse.BooleanOptionalAction, default=None,
+                   help="Jointly apply RandomCrop/Resize/Rotate(+-5deg) to head image and BBox/point labels (defaults to True iff geometry supervision is active)")
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--resume-completed-epochs", type=float, default=0)
@@ -314,6 +328,12 @@ if __name__ == "__main__":
     p.add_argument("--checkpoint-interval-epochs", type=float, default=DEFAULT_CHECKPOINT_INTERVAL_EPOCHS)
     p.add_argument("--save-freq", type=int, help="Explicit checkpoint interval in optimizer updates")
     p.add_argument("--archive", help="OSS-mounted archive directory; saves local Orbax files first")
+    p.add_argument(
+        "--archive-train-state",
+        choices=("latest", "all", "none"),
+        default="latest",
+        help="Archive policy for optimizer train_state/: latest keeps only the newest archived train_state",
+    )
     p.add_argument("--log-freq", type=int, default=10)
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--normalization", choices=("q01q99", "minmax"), default="q01q99")

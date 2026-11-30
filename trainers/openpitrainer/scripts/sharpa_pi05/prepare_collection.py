@@ -31,7 +31,7 @@ def recover(root, report, entry, key):
     return np.flatnonzero(np.diff(np.r_[False, invalid, False].astype(np.int8))).reshape(-1, 2).tolist()
 
 
-def prepare_collection(collection, output):
+def prepare_collection(collection, output, *, val_ratio=0.0, split_seed=42):
     collection = Path(collection).resolve()
     document = read(collection)
     if document["format"] != "lerobot_v3":
@@ -68,7 +68,15 @@ def prepare_collection(collection, output):
                            "selection": selection, "original_temporal_quality": old})
         print(json.dumps({"source": str(root), "selected_episodes": len(selected),
                           "recovered_joint_or_other_stream_gaps": len(missing)}), flush=True)
-    prepare(sources, output, selections=selections, quality=quality, collection=str(collection))
+    prepare(
+        sources,
+        output,
+        selections=selections,
+        quality=quality,
+        collection=str(collection),
+        val_ratio=val_ratio,
+        split_seed=split_seed,
+    )
     (Path(output) / "collection_identity.json").write_text(json.dumps(identities, ensure_ascii=False, indent=2))
     (Path(output) / "collection.json").write_text(json.dumps(document, ensure_ascii=False, indent=2))
 
@@ -77,5 +85,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--collection", required=True)
     p.add_argument("--output", required=True)
+    p.add_argument("--val-ratio", type=float, default=0.0)
+    p.add_argument("--split-seed", type=int, default=42)
     args = p.parse_args()
-    prepare_collection(args.collection, args.output)
+    prepare_collection(args.collection, args.output, val_ratio=args.val_ratio, split_seed=args.split_seed)

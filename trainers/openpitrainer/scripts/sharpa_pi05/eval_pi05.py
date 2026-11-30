@@ -1,0 +1,343 @@
+"""Standardized offline evaluation gate for PI0.5-Sharpa v1.0 checkpoints.
+
+Evaluates open-loop accuracy by joint group (left/right arm & hand), chunk smoothness,
+and simulated asynchronous RTC boundary continuity across configurable delays (0/4/8/10)
+without connecting to robot hardware.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import time
+
+import numpy as np
+
+from action_postprocess import ARM_SLICE_INDICES, HAND_SLICE_INDICES
+from dataset import SharpaDataset
+
+JOINT_GROUPS = {
+    "left_arm": slice(0, 7),
+    "left_hand": slice(7, 29),
+    "right_arm": slice(29, 36),
+    "right_hand": slice(36, 58),
+    "all": slice(0, 58),
+}
+
+
+def _select_indices(total: int, max_samples: int) -> list[int]:
+    if total <= 0:
+        return []
+    if max_samples <= 0 or total <= max_samples:
+        return list(range(total))
+    return sorted({int(round(x)) for x in np.linspace(0, total - 1, max_samples)})
+
+
+def _build_obs(sample: dict, cameras: tuple[str, ...]) -> dict:
+    return {
+        "images": {cam: sample["images"][cam] for cam in cameras},
+        "state": np.asarray(sample["state"], dtype=np.float32),
+        "prompt": sample["prompt"],
+    }
+
+
+def _find_rtc_pairs(dataset: SharpaDataset, stride: int, delay: int, max_pairs: int) -> list[tuple[int, int]]:
+    """Find anchor pairs (idx1, idx2) within the same episode separated by ``stride`` frames."""
+    anchor_to_idx = {int(a): i for i, a in enumerate(dataset.anchors)}
+    candidates = []
+    for idx1, phys1 in enumerate(dataset.anchors):
+        phys1 = int(phys1)
+        phys2 = phys1 + stride
+        idx2 = anchor_to_idx.get(phys2)
+        if idx2 is None:
+            continue
+        if int(dataset.episode[phys1]) != int(dataset.episode[phys2]):
+            continue
+        if int(dataset.target_end[phys1]) < phys1 + stride + delay:
+            continue
+        if int(dataset.target_end[phys2]) <= phys2 + delay:
+            continue
+        candidates.append((idx1, idx2))
+    picks = _select_indices(len(candidates), max_pairs)
+    return [candidates[i] for i in picks]
+
+
+def evaluate_policy(
+    policy,
+    dataset: SharpaDataset,
+    *,
+    max_samples: int = 64,
+    rtc_delays: tuple[int, ...] = (0, 4, 8, 10),
+    rtc_stride: int = 8,
+    max_rtc_pairs: int = 16,
+    compare_guided: bool = False,
+    max_arm_mae_rad: float | None = None,
+    max_cutover_arm_jump_rad: float | None = None,
+) -> dict:
+    """Run offline open-loop and simulated async RTC evaluations on ``policy``."""
+    cameras = tuple(getattr(policy, "cameras", ("head_color", "left_wrist_color", "right_wrist_color")))
+    horizon = int(getattr(policy, "horizon", 50))
+    max_delay = int(getattr(policy, "max_delay", 10))
+    indices = _select_indices(len(dataset), max_samples)
+    if not indices:
+        raise ValueError("Dataset split contains no anchors to evaluate")
+
+    abs_errors_by_group = {name: [] for name in JOINT_GROUPS}
+    sq_errors_by_group = {name: [] for name in JOINT_GROUPS}
+    init_arm_jumps = []
+    init_hand_jumps = []
+    max_arm_steps = []
+    max_hand_steps = []
+    arm_jerks = []
+    hand_jerks = []
+    latencies_ms = []
+    all_finite = True
+    shape_valid = True
+
+    t_start = time.monotonic()
+    for idx in indices:
+        sample = dataset[idx]
+        obs = _build_obs(sample, cameras)
+        t0 = time.monotonic()
+        out = policy.infer({**obs, "rtc_mode": "off"} if getattr(policy, "allow_mode_override", False) else obs)
+        latencies_ms.append((time.monotonic() - t0) * 1000.0)
+        pred = np.asarray(out["actions"], dtype=np.float32)
+        if pred.shape != (horizon, 58):
+            shape_valid = False
+            continue
+        if not np.isfinite(pred).all():
+            all_finite = False
+            continue
+        target = np.asarray(sample["actions"], dtype=np.float32)
+        valid = np.asarray(sample["action_valid"], dtype=bool)
+        diff = pred[valid] - target[valid]
+        for name, sl in JOINT_GROUPS.items():
+            sub = diff[:, sl]
+            abs_errors_by_group[name].append(np.abs(sub))
+            sq_errors_by_group[name].append(np.square(sub))
+        state = np.asarray(sample["state"], dtype=np.float32)
+        init_arm_jumps.append(float(np.max(np.abs(pred[0, ARM_SLICE_INDICES] - state[ARM_SLICE_INDICES]))))
+        init_hand_jumps.append(float(np.max(np.abs(pred[0, HAND_SLICE_INDICES] - state[HAND_SLICE_INDICES]))))
+        if horizon > 1:
+            step_diff = np.abs(np.diff(pred, axis=0))
+            max_arm_steps.append(float(np.max(step_diff[:, ARM_SLICE_INDICES])))
+            max_hand_steps.append(float(np.max(step_diff[:, HAND_SLICE_INDICES])))
+        if horizon > 3:
+            jerk = np.abs(np.diff(pred, n=3, axis=0))
+            arm_jerks.append(float(np.mean(jerk[:, ARM_SLICE_INDICES])))
+            hand_jerks.append(float(np.mean(jerk[:, HAND_SLICE_INDICES])))
+
+    open_loop_groups = {}
+    for name in JOINT_GROUPS:
+        if abs_errors_by_group[name]:
+            ae = np.concatenate(abs_errors_by_group[name], axis=0)
+            se = np.concatenate(sq_errors_by_group[name], axis=0)
+            open_loop_groups[name] = {
+                "mae_rad": round(float(np.mean(ae)), 6),
+                "rmse_rad": round(float(np.sqrt(np.mean(se))), 6),
+                "p95_abs_err_rad": round(float(np.percentile(ae, 95)), 6),
+            }
+        else:
+            open_loop_groups[name] = {"mae_rad": None, "rmse_rad": None, "p95_abs_err_rad": None}
+
+    open_loop = {
+        "samples": len(indices),
+        "groups": open_loop_groups,
+        "initial_jump_arm_mean_rad": round(float(np.mean(init_arm_jumps)), 6) if init_arm_jumps else None,
+        "initial_jump_arm_max_rad": round(float(np.max(init_arm_jumps)), 6) if init_arm_jumps else None,
+        "initial_jump_hand_mean_rad": round(float(np.mean(init_hand_jumps)), 6) if init_hand_jumps else None,
+        "max_step_arm_mean_rad": round(float(np.mean(max_arm_steps)), 6) if max_arm_steps else None,
+        "max_step_hand_mean_rad": round(float(np.mean(max_hand_steps)), 6) if max_hand_steps else None,
+        "jerk_arm_mean": round(float(np.mean(arm_jerks)), 6) if arm_jerks else None,
+        "jerk_hand_mean": round(float(np.mean(hand_jerks)), 6) if hand_jerks else None,
+        "latency_ms_mean": round(float(np.mean(latencies_ms)), 3) if latencies_ms else None,
+        "latency_ms_p95": round(float(np.percentile(latencies_ms, 95)), 3) if latencies_ms else None,
+    }
+
+    rtc_results = {}
+    max_prefix_err_overall = 0.0
+    max_cutover_arm_overall = 0.0
+    allow_override = bool(getattr(policy, "allow_mode_override", False))
+
+    for delay in rtc_delays:
+        delay = int(delay)
+        if delay < 0 or delay > max_delay or rtc_stride + delay >= horizon:
+            continue
+        pairs = _find_rtc_pairs(dataset, rtc_stride, max(delay, 1), max_rtc_pairs)
+        if not pairs:
+            rtc_results[str(delay)] = {"pairs": 0, "skipped_reason": "no_contiguous_pairs"}
+            continue
+        prefix_errs = []
+        cutover_arm_trained = []
+        cutover_hand_trained = []
+        cutover_arm_open = []
+        post_mae_trained = []
+        cutover_arm_guided = []
+
+        for idx1, idx2 in pairs:
+            s1, s2 = dataset[idx1], dataset[idx2]
+            obs1 = _build_obs(s1, cameras)
+            obs2 = _build_obs(s2, cameras)
+            chunk1 = np.asarray(policy.infer(obs1)["actions"], dtype=np.float32)
+            chunk2_open = np.asarray(
+                policy.infer({**obs2, "rtc_mode": "off"} if allow_override else obs2)["actions"],
+                dtype=np.float32,
+            )
+            if delay == 0:
+                ref_prev = chunk1[rtc_stride - 1] if rtc_stride > 0 else np.asarray(s2["state"], dtype=np.float32)
+                cutover_arm_open.append(
+                    float(np.max(np.abs(chunk2_open[0, ARM_SLICE_INDICES] - ref_prev[ARM_SLICE_INDICES])))
+                )
+                cutover_arm_trained.append(cutover_arm_open[-1])
+                cutover_hand_trained.append(
+                    float(np.max(np.abs(chunk2_open[0, HAND_SLICE_INDICES] - ref_prev[HAND_SLICE_INDICES])))
+                )
+                continue
+
+            prefix = chunk1[rtc_stride : rtc_stride + delay].copy()
+            req_trained = {**obs2, "action_prefix": prefix, "prefix_length": delay}
+            if allow_override:
+                req_trained["rtc_mode"] = "trained"
+            chunk2_trained = np.asarray(policy.infer(req_trained)["actions"], dtype=np.float32)
+            if not np.isfinite(chunk2_trained).all():
+                all_finite = False
+                continue
+
+            p_err = float(np.max(np.abs(chunk2_trained[:delay] - prefix)))
+            prefix_errs.append(p_err)
+            max_prefix_err_overall = max(max_prefix_err_overall, p_err)
+
+            arm_jump = float(np.max(np.abs(chunk2_trained[delay, ARM_SLICE_INDICES] - prefix[delay - 1, ARM_SLICE_INDICES])))
+            hand_jump = float(np.max(np.abs(chunk2_trained[delay, HAND_SLICE_INDICES] - prefix[delay - 1, HAND_SLICE_INDICES])))
+            arm_jump_open = float(np.max(np.abs(chunk2_open[delay, ARM_SLICE_INDICES] - prefix[delay - 1, ARM_SLICE_INDICES])))
+            cutover_arm_trained.append(arm_jump)
+            cutover_hand_trained.append(hand_jump)
+            cutover_arm_open.append(arm_jump_open)
+            max_cutover_arm_overall = max(max_cutover_arm_overall, arm_jump)
+
+            valid2 = np.asarray(s2["action_valid"], dtype=bool)
+            post_mask = valid2.copy()
+            post_mask[:delay] = False
+            if post_mask.any():
+                target2 = np.asarray(s2["actions"], dtype=np.float32)
+                post_mae_trained.append(float(np.mean(np.abs(chunk2_trained[post_mask] - target2[post_mask]))))
+
+            if compare_guided and allow_override:
+                prev_tail = chunk1[rtc_stride:]
+                req_guided = {
+                    **obs2,
+                    "rtc_mode": "guided",
+                    "prev_action_chunk": prev_tail,
+                    "prefix_attention_start": delay,
+                    "prefix_attention_horizon": min(len(prev_tail), delay + 10),
+                }
+                chunk2_guided = np.asarray(policy.infer(req_guided)["actions"], dtype=np.float32)
+                cutover_arm_guided.append(
+                    float(np.max(np.abs(chunk2_guided[delay, ARM_SLICE_INDICES] - prefix[delay - 1, ARM_SLICE_INDICES])))
+                )
+
+        entry = {
+            "pairs": len(pairs),
+            "prefix_max_abs_err_rad": round(float(np.max(prefix_errs)), 8) if prefix_errs else 0.0,
+            "cutover_arm_jump_trained_mean_rad": round(float(np.mean(cutover_arm_trained)), 6),
+            "cutover_arm_jump_trained_max_rad": round(float(np.max(cutover_arm_trained)), 6),
+            "cutover_hand_jump_trained_mean_rad": round(float(np.mean(cutover_hand_trained)), 6),
+            "cutover_arm_jump_open_mean_rad": round(float(np.mean(cutover_arm_open)), 6),
+            "post_cutover_mae_rad": round(float(np.mean(post_mae_trained)), 6) if post_mae_trained else None,
+        }
+        if cutover_arm_guided:
+            entry["cutover_arm_jump_guided_mean_rad"] = round(float(np.mean(cutover_arm_guided)), 6)
+        rtc_results[str(delay)] = entry
+
+    arm_mae = max(
+        x for x in (
+            open_loop_groups["left_arm"]["mae_rad"],
+            open_loop_groups["right_arm"]["mae_rad"],
+        )
+        if x is not None
+    ) if open_loop_groups["left_arm"]["mae_rad"] is not None else None
+
+    checks = {
+        "all_finite": all_finite,
+        "shape_valid": shape_valid,
+        "trained_rtc_prefix_exact": max_prefix_err_overall <= 1e-5,
+    }
+    if max_arm_mae_rad is not None and arm_mae is not None:
+        checks["arm_mae_within_limit"] = arm_mae <= float(max_arm_mae_rad)
+    if max_cutover_arm_jump_rad is not None:
+        checks["cutover_arm_jump_within_limit"] = max_cutover_arm_overall <= float(max_cutover_arm_jump_rad)
+
+    return {
+        "dataset": str(dataset.root),
+        "split": dataset.split,
+        "horizon": horizon,
+        "rtc_stride": rtc_stride,
+        "open_loop": open_loop,
+        "rtc": rtc_results,
+        "checks": checks,
+        "gate_passed": all(checks.values()),
+        "elapsed_seconds": round(time.monotonic() - t_start, 2),
+    }
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--checkpoint", type=Path, required=True)
+    p.add_argument("--dataset", type=Path, required=True, help="Prepared dataset directory")
+    p.add_argument("--assets-root", type=Path, help="Directory containing big_vision/paligemma_tokenizer.model")
+    p.add_argument("--split", choices=("auto", "val", "train", "all"), default="auto")
+    p.add_argument("--max-samples", type=int, default=64)
+    p.add_argument("--rtc-delays", default="0,4,8,10")
+    p.add_argument("--rtc-stride", type=int, default=8)
+    p.add_argument("--max-rtc-pairs", type=int, default=16)
+    p.add_argument("--num-steps", type=int, default=10)
+    p.add_argument("--compare-guided", action="store_true")
+    p.add_argument("--max-arm-mae-rad", type=float, default=None)
+    p.add_argument("--max-cutover-arm-jump-rad", type=float, default=None)
+    p.add_argument("--output", type=Path, help="Optional JSON path to write eval_report.json")
+    args = p.parse_args()
+
+    checkpoint = args.checkpoint.resolve()
+    os.environ.setdefault("OPENPI_DATA_HOME", str((args.assets_root or checkpoint).resolve()))
+    os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+
+    from serve_pi05 import create_policy
+
+    split = args.split
+    if split == "auto":
+        split = "val" if (args.dataset / "val_anchors.npy").is_file() else "train"
+    dataset = SharpaDataset(args.dataset, split=split)
+    delays = tuple(int(x.strip()) for x in args.rtc_delays.split(",") if x.strip())
+    policy = create_policy(
+        checkpoint,
+        rtc_mode="trained",
+        allow_mode_override=True,
+        num_steps=args.num_steps,
+    )
+    report = evaluate_policy(
+        policy,
+        dataset,
+        max_samples=args.max_samples,
+        rtc_delays=delays,
+        rtc_stride=args.rtc_stride,
+        max_rtc_pairs=args.max_rtc_pairs,
+        compare_guided=args.compare_guided,
+        max_arm_mae_rad=args.max_arm_mae_rad,
+        max_cutover_arm_jump_rad=args.max_cutover_arm_jump_rad,
+    )
+    report["checkpoint"] = str(checkpoint)
+    report["metadata"] = policy.metadata
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        tmp = args.output.with_name(args.output.name + ".tmp")
+        tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        tmp.replace(args.output)
+    print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
+    if not report["gate_passed"]:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

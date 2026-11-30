@@ -321,6 +321,8 @@ def main(plan_path):
         ]
         if "normalization" in plan:
             command += ["--normalization", str(plan["normalization"])]
+        if "archive_train_state" in plan:
+            command += ["--archive-train-state", str(plan["archive_train_state"])]
         if plan.get("bbox_annotations"):
             from bbox import load_bbox_targets
 

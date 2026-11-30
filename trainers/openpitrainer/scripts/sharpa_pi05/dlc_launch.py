@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import tarfile
 
-from config import build
+from config import DEFAULT_BBOX_LOSS_WEIGHT, PI05_CONTRACT_VERSION, STATE_CLIP_RANGE, build
 from schedule import DEFAULT_CHECKPOINT_INTERVAL_EPOCHS, training_plan
 from visual_preprocessing import camera_enabled
 
@@ -125,11 +125,16 @@ def pack_source_archive(repo_root: Path, revision: str, output_tar: Path):
         check=True,
     )
     required = {
+        "trainers/openpitrainer/scripts/sharpa_pi05/action_postprocess.py",
+        "trainers/openpitrainer/scripts/sharpa_pi05/archive.py",
         "trainers/openpitrainer/scripts/sharpa_pi05/dlc_worker.py",
+        "trainers/openpitrainer/scripts/sharpa_pi05/eval_pi05.py",
         "trainers/openpitrainer/scripts/sharpa_pi05/train.py",
         "trainers/openpitrainer/scripts/sharpa_pi05/config.py",
         "trainers/openpitrainer/scripts/sharpa_pi05/dataset.py",
         "trainers/openpitrainer/scripts/sharpa_pi05/model.py",
+        "trainers/openpitrainer/scripts/sharpa_pi05/serve_pi05.py",
+        "trainers/openpitrainer/scripts/sharpa_pi05/pi05_rxmotion.py",
         "trainers/openpitrainer/scripts/sharpa_pi05/workbench_export.py",
     }
     with tarfile.open(tmp) as tar:
@@ -150,7 +155,8 @@ def build_plan(
     batch_size: int,
     epochs: int = 10,
     checkpoint_interval_epochs: float = DEFAULT_CHECKPOINT_INTERVAL_EPOCHS,
-    normalization: str = "minmax",
+    normalization: str = "q01q99",
+    archive_train_state: str = "latest",
     workers: int = 12,
     video_backend: str = "auto",
     stage_videos_to_shm: bool = True,
@@ -174,7 +180,7 @@ def build_plan(
     variant: str = "",
     registry_key: str = "",
     bbox_annotations: str | None = None,
-    bbox_loss_weight: float = 0.0,
+    bbox_loss_weight: float | None = None,
     affordance_loss_weight: float = 0.0,
     bbox_spatial_augmentation: bool | None = None,
 ):
@@ -182,6 +188,11 @@ def build_plan(
         raise ValueError(f"Global batch_size={batch_size} must be divisible by gpus={gpus}")
     if normalization not in ("minmax", "q01q99"):
         raise ValueError(f"Unsupported normalization: {normalization}")
+    if archive_train_state not in ("latest", "all", "none"):
+        raise ValueError(f"Unsupported archive_train_state: {archive_train_state}")
+    resolved_bbox_weight = (
+        DEFAULT_BBOX_LOSS_WEIGHT if (bbox_annotations and not affordance_loss_weight) else 0.0
+    ) if bbox_loss_weight is None else float(bbox_loss_weight)
 
     prepared_dir = Path(prepared_data).resolve()
     meta = json.loads((prepared_dir / "metadata.json").read_text())
@@ -203,7 +214,7 @@ def build_plan(
     camera_masks = {c: camera_enabled(visual_policy, c) for c in meta["cameras"]}
 
     bbox_fields = {}
-    if bbox_annotations and (bbox_loss_weight > 0 or affordance_loss_weight > 0):
+    if bbox_annotations and (resolved_bbox_weight > 0 or affordance_loss_weight > 0):
         from bbox import encode_bbox_queries, load_bbox_targets
 
         _, coverage = load_bbox_targets(prepared_dir, bbox_annotations)
@@ -212,7 +223,7 @@ def build_plan(
             "bbox_annotation_sha256": coverage["sha256"],
             "bbox_camera": coverage["camera"],
             "bbox_schema_version": coverage["version"],
-            "bbox_query_token_ids": encode_bbox_queries(coverage["version"]),
+            "bbox_query_token_ids": encode_bbox_queries(coverage["version"], queries=coverage["queries"]),
             "bbox_query_coord_counts": coverage["query_coord_counts"],
             "bbox_coverage": coverage,
             "bbox_spatial_augmentation": (
@@ -226,6 +237,8 @@ def build_plan(
 
     run_root = Path(run_root)
     plan.update(
+        contract_version=PI05_CONTRACT_VERSION,
+        state_clip_range=list(STATE_CLIP_RANGE),
         model="pi05",
         pretrained=pretrained,
         initialization_checkpoint=str(Path(pretrained) / "params"),
@@ -242,6 +255,7 @@ def build_plan(
         state_dim=58,
         action_semantics="absolute_arm_joint_and_hand_joint_targets_rad",
         normalization=normalization,
+        archive_train_state=archive_train_state,
         cameras=meta["cameras"],
         enabled_cameras=enabled_cameras,
         camera_masks=camera_masks,
@@ -251,7 +265,7 @@ def build_plan(
         rtc_max_delay=10,
         rtc_enabled=True,
         moge_enabled=False,
-        bbox_loss_weight=float(bbox_loss_weight),
+        bbox_loss_weight=float(resolved_bbox_weight),
         affordance_loss_weight=float(affordance_loss_weight),
         **bbox_fields,
         tokenizer=tokenizer,
@@ -450,17 +464,32 @@ def dlc_api(action: str, *args):
     return json.loads(result.stdout)
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--run-id", required=True)
-    p.add_argument("--prepared-data", required=True, help="Existing prepared_data directory")
+def main(argv=None):
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", help="Optional JSON run specification file; CLI flags override config keys")
+    pre_args, _ = pre.parse_known_args(argv)
+    config_defaults = {}
+    if pre_args.config:
+        raw_cfg = json.loads(Path(pre_args.config).read_text())
+        if not isinstance(raw_cfg, dict):
+            raise ValueError("--config must contain a JSON object")
+        config_defaults = raw_cfg
+
+    p = argparse.ArgumentParser(description=__doc__, parents=[pre])
+    p.add_argument("--run-id", required="run_id" not in config_defaults)
+    p.add_argument(
+        "--prepared-data",
+        required="prepared_data" not in config_defaults,
+        help="Existing prepared_data directory",
+    )
     p.add_argument("--runs-root", default=DEFAULT_RUNS_ROOT)
     p.add_argument("--backend", choices=("dlc", "local"), default="dlc")
     p.add_argument("--gpus", type=int, default=4)
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--checkpoint-interval-epochs", type=float, default=DEFAULT_CHECKPOINT_INTERVAL_EPOCHS)
-    p.add_argument("--normalization", choices=("minmax", "q01q99"), default="minmax")
+    p.add_argument("--normalization", choices=("q01q99", "minmax"), default="q01q99")
+    p.add_argument("--archive-train-state", choices=("latest", "all", "none"), default="latest")
     p.add_argument("--workers", type=int, default=12)
     p.add_argument("--video-backend", choices=("auto", "torchcodec", "pyav"), default="auto")
     p.add_argument("--stage-videos-to-shm", action=argparse.BooleanOptionalAction, default=True)
@@ -473,7 +502,7 @@ def main():
     p.add_argument("--shm-gib", type=int, help="Override pod SharedMemory GiB")
     p.add_argument("--mount-oss1", action="store_true", help="Force mounting OSS1 at /mnt/data1")
     p.add_argument("--bbox-annotations")
-    p.add_argument("--bbox-loss-weight", type=float, default=0.0)
+    p.add_argument("--bbox-loss-weight", type=float, default=None)
     p.add_argument("--affordance-loss-weight", type=float, default=0.0)
     p.add_argument("--bbox-spatial-augmentation", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--pretrained", default=DEFAULT_PRETRAINED)
@@ -489,7 +518,12 @@ def main():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--allow-dirty", action="store_true", help="Allow dry-run from a dirty worktree")
     p.add_argument("--submit", action="store_true", help="Actually call PAI DLC CreateJob")
-    args = p.parse_args()
+    if config_defaults:
+        unknown = sorted(set(config_defaults) - {action.dest for action in p._actions})
+        if unknown:
+            raise ValueError(f"Unknown keys in --config file: {unknown}")
+        p.set_defaults(**config_defaults)
+    args = p.parse_args(argv)
 
     if args.submit and args.backend != "dlc":
         raise ValueError("--submit is only supported with --backend dlc")
@@ -524,6 +558,7 @@ def main():
         epochs=args.epochs,
         checkpoint_interval_epochs=args.checkpoint_interval_epochs,
         normalization=args.normalization,
+        archive_train_state=args.archive_train_state,
         workers=args.workers,
         video_backend=args.video_backend,
         stage_videos_to_shm=args.stage_videos_to_shm,

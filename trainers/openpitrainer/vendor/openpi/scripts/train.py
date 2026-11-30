@@ -147,7 +147,7 @@ def train_step(
     def loss_fn(
         model: _model.BaseModel, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions
     ):
-        if getattr(config.model, "bbox_loss_weight", 0.0):
+        if getattr(config.model, "bbox_loss_weight", 0.0) or getattr(config.model, "affordance_loss_weight", 0.0):
             return model.compute_loss_with_metrics(rng, observation, actions, train=True)
         chunked_loss = model.compute_loss(rng, observation, actions, train=True)
         return jnp.mean(chunked_loss), {}

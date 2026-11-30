@@ -35,10 +35,13 @@ class EpochSampler:
 
 
 class SharpaDataset:
-    def __init__(self, root, horizon=50, bbox_targets=None):
+    def __init__(self, root, horizon=50, bbox_targets=None, *, split="train"):
+        if split not in ("train", "val", "all"):
+            raise ValueError(f"Unsupported dataset split: {split}")
         self.root = Path(root)
         self.horizon = horizon
         self.bbox_targets = bbox_targets
+        self.split = split
         self.meta = json.loads((self.root / "metadata.json").read_text())
         expected_fields = [list(item) for item in FIELDS]
         if (
@@ -53,11 +56,32 @@ class SharpaDataset:
         self._open()
 
     def _open(self):
-        for key in ("state", "actions", "timestamp", "episode", "task", "anchors", "target_end"):
+        for key in ("state", "actions", "timestamp", "episode", "task", "target_end"):
             setattr(self, key, np.load(self.root / (key + ".npy"), mmap_mode="r"))
+        if self.split == "train":
+            self.anchors = np.load(self.root / "anchors.npy", mmap_mode="r")
+        elif self.split == "val":
+            val_path = self.root / "val_anchors.npy"
+            if not val_path.is_file():
+                raise FileNotFoundError(f"Dataset has no held-out validation split: {val_path}")
+            self.anchors = np.load(val_path, mmap_mode="r")
+        else:
+            train_anchors = np.load(self.root / "anchors.npy", mmap_mode="r")
+            val_path = self.root / "val_anchors.npy"
+            if val_path.is_file():
+                val_anchors = np.load(val_path, mmap_mode="r")
+                self.anchors = np.union1d(train_anchors, val_anchors)
+            else:
+                self.anchors = train_anchors
 
     def __getstate__(self):
-        return {"root": self.root, "horizon": self.horizon, "meta": self.meta, "bbox_targets": self.bbox_targets}
+        return {
+            "root": self.root,
+            "horizon": self.horizon,
+            "meta": self.meta,
+            "bbox_targets": self.bbox_targets,
+            "split": self.split,
+        }
 
     def __setstate__(self, state):
         self.__dict__.update(state)

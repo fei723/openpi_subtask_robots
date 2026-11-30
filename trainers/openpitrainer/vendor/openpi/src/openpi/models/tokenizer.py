@@ -11,6 +11,12 @@ import openpi.models.utils.fsq_tokenizer as fsq_tokenizer
 import openpi.shared.download as download
 
 
+def _discretize_state(state: np.ndarray) -> np.ndarray:
+    """Discretize normalized state into 256 bins [0, 255], clamping tails to [-1, 1]."""
+    clipped = np.clip(state, -1.0, 1.0)
+    return np.digitize(clipped, bins=np.linspace(-1, 1, 256 + 1)[:-1]) - 1
+
+
 class PaligemmaTokenizer:
     def __init__(self, max_len: int = 48):
         self._max_len = max_len
@@ -23,7 +29,7 @@ class PaligemmaTokenizer:
         cleaned_text = prompt.strip().replace("_", " ").replace("\n", " ")
         if state is not None:
             # This is the Pi05 format, where the state is part of the discrete language input.
-            discretized_state = np.digitize(state, bins=np.linspace(-1, 1, 256 + 1)[:-1]) - 1
+            discretized_state = _discretize_state(state)
             state_str = " ".join(map(str, discretized_state))
             full_prompt = f"Task: {cleaned_text}, State: {state_str};\nAction: "
             tokens = self._tokenizer.encode(full_prompt, add_bos=True)
@@ -66,8 +72,8 @@ class FASTTokenizer:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         cleaned_text = prompt.lower().strip().replace("_", " ")
 
-        # Convention: state gets discretized into 256 discrete bins (assumed range after normalization: [-1, 1])
-        discretized_state = np.digitize(state, bins=np.linspace(-1, 1, 256 + 1)[:-1]) - 1
+        # Convention: state gets discretized into 256 discrete bins (clamped to [-1, 1])
+        discretized_state = _discretize_state(state)
 
         # Convention: prefix includes prompt and string-representation of state, followed by ';'
         state_str = " ".join(map(str, discretized_state))
@@ -179,8 +185,8 @@ class BinningTokenizer:
         """
         cleaned_text = prompt.lower().strip().replace("_", " ")
 
-        # Convention: state gets discretized into 256 discrete bins (assumed range after normalization: [-1, 1])
-        discretized_state = np.digitize(state, bins=np.linspace(-1, 1, 256 + 1)[:-1]) - 1
+        # Convention: state gets discretized into 256 discrete bins (clamped to [-1, 1])
+        discretized_state = _discretize_state(state)
 
         # Convention: prefix includes prompt and string-representation of state, followed by ';'
         state_str = " ".join(map(str, discretized_state))
@@ -302,8 +308,8 @@ class FSQTokenizer:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         cleaned_text = prompt.lower().strip().replace("_", " ")
 
-        # Convention: state gets discretized into 256 discrete bins (assumed range after normalization: [-1, 1])
-        discretized_state = np.digitize(state, bins=np.linspace(-1, 1, 256 + 1)[:-1]) - 1
+        # Convention: state gets discretized into 256 discrete bins (clamped to [-1, 1])
+        discretized_state = _discretize_state(state)
 
         # Convention: prefix includes prompt and string-representation of state, followed by ';'
         state_str = " ".join(map(str, discretized_state))

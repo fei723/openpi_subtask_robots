@@ -1,5 +1,13 @@
 [tool.pytest.ini_options]
-testpaths = ["tests", "scripts/sharpa_pi05/test_contract.py", "scripts/sharpa_pi05/test_checkpoint_io.py"]
+testpaths = [
+    "tests",
+    "scripts/sharpa_pi05/test_contract.py",
+    "scripts/sharpa_pi05/test_checkpoint_io.py",
+    "scripts/sharpa_pi05/test_bbox.py",
+    "scripts/sharpa_pi05/test_affordance_model.py",
+    "scripts/sharpa_pi05/test_dual_right_view.py",
+    "scripts/sharpa_pi05/test_visual_preprocessing.py",
+]
 pythonpath = ["scripts/sharpa_pi05"]
 
 [tool.ruff]
