@@ -785,12 +785,17 @@ def test_async_joint58_rtc_controller_full_cycle_and_starvation_recovery():
     req0 = ctrl.prepare_request(snap(t0), "Attach tip", t0)
     assert req0["delay"] == 0
     resp0 = server.infer(req0["observation"])
-    info0 = ctrl.accept_response(resp0, req0, now_ns=t0 + 100_000_000, request_s=0.10)
-    assert info0["accepted"] is True and info0["remaining_actions"] > 20
+    t_boot = t0 + 100_000_000
+    info0 = ctrl.accept_response(resp0, req0, now_ns=t_boot, request_s=0.10)
+    assert info0["accepted"] is True and info0["bootstrap"] is True and info0["remaining_actions"] == 50
+    cmd0, st0 = ctrl.next_command(t_boot, now_mono=0.1)
+    assert cmd0 is not None and not st0["holding"] and st0["fault"] is None
+    # Smooth bootstrap blend from resting state (0.0 -> 0.2): first arm step must stay within rate limit.
+    assert float(np.max(np.abs(cmd0[ARM_SLICE_INDICES]))) <= 1.0 / 30.0 + 1e-5
 
-    # Advance 32 ticks (~30Hz) so remaining drops below queue_threshold=20
-    t_mid = t0 + 32 * period_ns
-    cmd_mid, st_mid = ctrl.next_command(t_mid, now_mono=1.0)
+    # Advance 32 ticks (~30Hz) from bootstrap arrival so remaining drops below queue_threshold=20
+    t_mid = t_boot + 32 * period_ns
+    cmd_mid, st_mid = ctrl.next_command(t_mid, now_mono=1.1)
     assert cmd_mid is not None and not st_mid["holding"] and st_mid["fault"] is None
     assert ctrl.should_refill(t_mid, pending=False)
 
@@ -806,13 +811,36 @@ def test_async_joint58_rtc_controller_full_cycle_and_starvation_recovery():
         ctrl.accept_response(bad_resp, req1, now_ns=t_mid + 90_000_000, request_s=0.08)
 
     info1 = ctrl.accept_response(resp1, req1, now_ns=t_mid + 90_000_000, request_s=0.08)
-    assert info1["accepted"] is True and info1["remaining_actions"] > 30
+    assert info1["accepted"] is True and info1["bootstrap"] is False and info1["remaining_actions"] > 30
 
-    # Starvation recovery: advance past trajectory end -> holds last action then times out past grace
+    # Starvation recovery: advance past trajectory end -> holds last action, then recovers cleanly via refill
     t_starve = t_mid + 60 * period_ns
     cmd_hold, st_hold = ctrl.next_command(t_starve, now_mono=10.0)
-    assert cmd_hold is not None and st_hold["holding"] is True and ctrl.underflows == 1
-    cmd_timeout, st_timeout = ctrl.next_command(t_starve + period_ns, now_mono=10.5)
+    assert cmd_hold is not None and st_hold["holding"] is True and st_hold["entered_hold"] is True
+    assert ctrl.underflows == 1
+    req_rec = ctrl.prepare_request(snap(t_starve), "Attach tip", t_starve + 10_000_000)
+    assert req_rec is not None and req_rec["delay"] >= 1
+    resp_rec = server.infer(req_rec["observation"])
+    info_rec = ctrl.accept_response(resp_rec, req_rec, now_ns=t_starve + 60_000_000, request_s=0.05)
+    assert info_rec["accepted"] is True and info_rec["remaining_actions"] > 30
+    # Between recovery accept and activation_ns, must not spam refills or shadow the queued recovery plan.
+    t_wait = t_starve + 2 * period_ns
+    assert ctrl.should_refill(t_wait, pending=False) is False
+    cmd_wait, st_wait = ctrl.next_command(t_wait, now_mono=10.07)
+    assert cmd_wait is not None and st_wait["holding"] is True and st_wait["fault"] is None
+    assert np.allclose(cmd_wait, cmd_hold, atol=1e-6)
+    t_resume = t_starve + round(req_rec["delay"] * (1e9 / 30.0))
+    cmd_res, st_res = ctrl.next_command(t_resume, now_mono=10.2)
+    assert cmd_res is not None and st_res["holding"] is False and st_res["resumed"] is True
+    assert np.allclose(cmd_res, cmd_hold + 0.005, atol=1e-5)
+
+    # Exceeding starvation grace without refill must fault cleanly even while synthetic hold plan is active
+    t_starve2 = t_resume + 60 * period_ns
+    cmd_hold2, st_hold2 = ctrl.next_command(t_starve2, now_mono=20.0)
+    assert cmd_hold2 is not None and st_hold2["entered_hold"] is True
+    cmd_hold2_mid, st_hold2_mid = ctrl.next_command(t_starve2 + period_ns, now_mono=20.05)
+    assert cmd_hold2_mid is not None and st_hold2_mid["holding"] is True and st_hold2_mid["fault"] is None
+    cmd_timeout, st_timeout = ctrl.next_command(t_starve2 + 2 * period_ns, now_mono=20.5)
     assert cmd_timeout is None and st_timeout["fault"] is not None
 
 
@@ -1027,12 +1055,13 @@ def test_serving_client_continuity_queue_bounds_and_eval_gate_hardening(tmp_path
     assert np.isclose(resp["raw_prefix_max_abs_err_rad"], 0.005, atol=1e-6)
     np.testing.assert_array_equal(resp["actions"][:4], pref)
 
-    # 5) 2-RGB WashCrop config now carries velocity limits, and Pi05Joint58Client enforces cross-chunk continuity
-    #    and refuses prefix exemption when server runs in 'off' mode.
+    # 5) 2-RGB WashCrop config carries calibrated velocity limits (1.0/3.0 rad/s), and Pi05Joint58Client
+    #    enforces cross-chunk continuity and refuses prefix exemption when server runs in 'off' mode.
     cfg_2rgb = json.loads(
         (Path(__file__).resolve().parents[1] / "scripts/sharpa_pi05/pi05_washcrop_rxmotion.json").read_text()
     )
-    assert cfg_2rgb["postprocess"]["max_arm_speed_rad_s"] == 0.8
+    assert cfg_2rgb["postprocess"]["max_arm_speed_rad_s"] == 1.0
+    assert cfg_2rgb["postprocess"]["max_hand_speed_rad_s"] == 3.0
     cfg_3rgb = json.loads(
         (Path(__file__).resolve().parents[1] / "scripts/sharpa_pi05/pi05_rxmotion_3rgb.json").read_text()
     )
@@ -1052,12 +1081,12 @@ def test_serving_client_continuity_queue_bounds_and_eval_gate_hardening(tmp_path
         "rtc/inference_delay": 4,
     }
     frames_1 = client.infer(OffServer(), snap, "task")
-    # In 'off' mode, row 0 must NOT be exempted from rate limit (max arm step = 0.8/30 = 0.0267 rad).
-    assert float(np.max(np.abs(frames_1[0]["left_arm"]))) <= 0.8 / 30.0 + 1e-5
+    # In 'off' mode, row 0 must NOT be exempted from rate limit (max arm step = 1.0/30 = 0.0333 rad).
+    assert float(np.max(np.abs(frames_1[0]["left_arm"]))) <= 1.0 / 30.0 + 1e-5
     # Consecutive serial chunk with lagging feedback must continue from frames_1[7], not jump back to state=0.
     frames_2 = client.infer(OffServer(), snap, "task")
     boundary_arm_step = float(np.max(np.abs(frames_2[0]["left_arm"] - frames_1[7]["left_arm"])))
-    assert boundary_arm_step <= 0.8 / 30.0 + 1e-5
+    assert boundary_arm_step <= 1.0 / 30.0 + 1e-5
 
     # 6) Joint58RTCQueue rejects expired bootstrap plans and bounds memory across 500 accepts.
     q = Joint58RTCQueue(hz=30.0, horizon=50, action_dim=58)
@@ -1197,3 +1226,171 @@ def test_projection_init_modes_and_58d_calibration_guard(tmp_path):
         run_id="r-d", run_root=tmp_path / "run_d", prepared_data=prep, gpus=2, batch_size=4, projection_init="plan_d"
     )
     assert p_plan_d["projection_init"] == "plan_d" and p_plan_d["calibrate_expanded_readout"] is True
+
+
+def test_real_robot_deploy_auto_config_eval_sampling_and_staging(tmp_path, monkeypatch):
+    import dataclasses
+
+    from config import STATE_CLIP_RANGE, build
+    from eval_pi05 import _select_indices
+    from infer import DEFAULT_TOKENIZER_REL, resolve_assets_root
+    from openpi.shared import normalize
+    from pi05_rxmotion import resolve_client_config_for_metadata, resolve_task_prompt
+    from stage_deploy import ADAPTER_FILES, stage_checkpoint
+    from train import write_deployment_metadata
+
+    # 1) Auto-config matches both 2-RGB dualview and 3-RGB server metadata, enforces expected_checkpoint_id,
+    #    and warns on prompt punctuation typos.
+    meta_2rgb = {
+        "checkpoint_id": "t03-run:15070",
+        "action_format": "joint_abs",
+        "action_dim": 58,
+        "action_horizon": 50,
+        "joint_units": "radians",
+        "joint_order": ["left_arm:7", "left_hand:22", "right_arm:7", "right_hand:22"],
+        "control_hz": 30,
+        "rgb_views": ["head_color", "right_wrist_color"],
+        "default_prompt": "Attach a pipette tip with the right hand",
+        "supported_prompts": ["Attach a pipette tip with the right hand"],
+        "rtc": {"mode": "trained", "max_delay": 10},
+    }
+    cfg2, desc2 = resolve_client_config_for_metadata(meta_2rgb, max_arm_speed_rad_s=0.75)
+    assert list(cfg2["cameras"]) == ["head_color", "right_wrist_color"]
+    assert cfg2["postprocess"]["max_arm_speed_rad_s"] == 0.75
+    assert "auto(" in desc2
+    c2 = Pi05Joint58Client({**cfg2, "checkpoint_id": "t03-run:15070"}, mode="joint")
+    c2.validate_metadata(meta_2rgb, fps=30)
+    c_wrong = Pi05Joint58Client({**cfg2, "checkpoint_id": "t04-run:25980"}, mode="joint")
+    with pytest.raises(ValueError, match="checkpoint_id"):
+        c_wrong.validate_metadata(meta_2rgb, fps=30)
+
+    prompt_auto, warn_auto = resolve_task_prompt(meta_2rgb, None)
+    assert prompt_auto == "Attach a pipette tip with the right hand" and warn_auto is None
+    meta_t4 = {
+        **meta_2rgb,
+        "rgb_views": ["head_color", "left_wrist_color", "right_wrist_color"],
+        "default_prompt": "Pick up the test tube, reorient it, and place it on the rack.",
+        "supported_prompts": [
+            "Pick up the test tube, reorient it, and place it on the rack.",
+            "Pick up the left test tube, reorient it, and place it on the rack.",
+        ],
+    }
+    cfg3, _ = resolve_client_config_for_metadata(meta_t4)
+    assert list(cfg3["cameras"]) == ["head_color", "left_wrist_color", "right_wrist_color"]
+    _, warn_typo = resolve_task_prompt(meta_t4, "Pick up the test tube, reorient it, and place it on the rack")
+    assert warn_typo is not None and "supported_prompts" in warn_typo
+
+    # 2) resolve_assets_root prefers bundled tokenizer and rejects missing explicit path.
+    tok_dir = tmp_path / "assets_ok"
+    (tok_dir / DEFAULT_TOKENIZER_REL).parent.mkdir(parents=True)
+    (tok_dir / DEFAULT_TOKENIZER_REL).write_bytes(b"tok")
+    assert resolve_assets_root(checkpoint=tok_dir) == tok_dir.resolve()
+    with pytest.raises(FileNotFoundError, match="--assets-root"):
+        resolve_assets_root(assets_root=tmp_path / "missing_assets")
+
+    # 3) _select_indices fixes multi-source identical-prompt bias and covers all 15 episodes across full range.
+    ep_ids = np.repeat(np.arange(15, dtype=np.int64), 330)
+    prompts = ["Attach a pipette tip with the right hand"] * len(ep_ids)
+    picks = _select_indices(len(ep_ids), 64, prompt_keys=prompts, episode_ids=ep_ids)
+    assert len(picks) == 64
+    assert len(set(ep_ids[picks].tolist())) == 15
+    assert picks[-1] > 4600 and picks[0] < 330
+
+    # 4) evaluate_policy reports client_postprocess telemetry and hand MAE gate.
+    monkeypatch.setenv("OPENPI_VIDEO_BACKEND", "pyav")
+    src = tmp_path / "eval_src2"
+    make_source(src, lengths=(18, 18, 18))
+    prep = tmp_path / "eval_prep2"
+    prepare([str(src)], prep)
+    ds = SharpaDataset(prep)
+
+    class FastJumpBackend:
+        def infer(self, inputs):
+            chunk = np.zeros((50, 58), dtype=np.float32)
+            chunk[:, 29] = np.linspace(0.0, 5.0, 50, dtype=np.float32)  # exceeds 1.0 rad/s
+            chunk[:, 36] = 0.5  # hand error > 0.1
+            return {"actions": chunk}
+
+    manifest_eval = {
+        "contract_version": PI05_CONTRACT_VERSION,
+        "normalization": "q01q99",
+        "model": {"action_horizon": 50, "action_dim": 58, "train_time_rtc_max_delay": 10},
+        "dataset": {"fps": 30, "tasks": ["test task"], "visual_preprocessing": {}},
+    }
+    pol = Pi05SharpaPolicy(FastJumpBackend(), manifest_eval, rtc_mode="trained", allow_mode_override=True)
+    rep = evaluate_policy(
+        pol,
+        ds,
+        max_samples=6,
+        rtc_delays=(0,),
+        rtc_stride=4,
+        max_hand_mae_rad=0.1,
+        client_postprocess=PostprocessConfig(control_hz=30.0, max_arm_speed_rad_s=1.0, max_hand_speed_rad_s=3.0),
+    )
+    assert rep["open_loop"]["covered_episodes"] == 3
+    assert rep["open_loop"]["client_postprocess"]["rate_limited_chunk_fraction"] == 1.0
+    assert rep["open_loop"]["client_postprocess"]["max_clip_delta_arm_rad"] > 0.5
+    assert rep["contract_passed"] is True
+    assert rep["quality_thresholds_configured"] is True
+    assert rep["checks"]["hand_mae_within_limit"] is False
+    assert rep["gate_passed"] is False
+
+    # 5) stage_checkpoint builds an offline-ready inference-only deploy directory with bundled tokenizer.
+    ds_stage = tmp_path / "stage_data"
+    ds_stage.mkdir()
+    raw = {
+        k: dict(
+            mean=np.zeros(58).tolist(),
+            std=np.ones(58).tolist(),
+            q01=np.full(58, -1.0).tolist(),
+            q99=np.full(58, 1.0).tolist(),
+        )
+        for k in ("state", "actions")
+    }
+    (ds_stage / "stats.json").write_text(json.dumps(raw))
+    settings = dict(
+        dataset=str(ds_stage),
+        output=str(tmp_path / "run_stage"),
+        pretrained="/unused/base",
+        batch_size=2,
+        steps=10,
+        save_freq=5,
+        fsdp_devices=1,
+        workers=0,
+    )
+    cfg = build(settings)
+    norms = normalize.load(Path(cfg.data.assets.assets_dir) / cfg.data.assets.asset_id)
+    src_cp = tmp_path / "run_stage/checkpoints/10"
+    (src_cp / "params").mkdir(parents=True)
+    (src_cp / "train_state").mkdir(parents=True)
+    (src_cp / "params/_METADATA").write_text("{}")
+    (src_cp / "train_state/_METADATA").write_text("{}")
+    normalize.save(src_cp / "assets/sharpa58_q01q99", norms)
+    stage_manifest = dict(
+        version=1,
+        contract_version=PI05_CONTRACT_VERSION,
+        state_clip_range=list(STATE_CLIP_RANGE),
+        projection_init="ortho_zero_out_v1",
+        settings=settings,
+        model=dataclasses.asdict(cfg.model),
+        fields=FIELDS,
+        cameras=CAMERAS,
+        normalization="q01q99",
+        finetune="full_model",
+        loss="global_valid_action_elements",
+        optimizer=dataclasses.asdict(cfg.optimizer),
+        lr_schedule=dataclasses.asdict(cfg.lr_schedule),
+        ema_decay=0.99,
+        deployment_params="EMA",
+        dataset=dict(fps=30, sources=["/data/source"], frames=20, episodes=2, tasks=["Pick up the test tube."]),
+    )
+    write_deployment_metadata(src_cp, stage_manifest)
+    staged_out = tmp_path / "staged/run_stage/ep10"
+    cand = stage_checkpoint(src_cp, staged_out, assets_root=tok_dir)
+    assert not (staged_out / "train_state").exists()
+    assert (staged_out / DEFAULT_TOKENIZER_REL).is_file()
+    assert (staged_out / "DEPLOY_COMMANDS.md").is_file()
+    assert (staged_out / "deployment_candidate.json").is_file()
+    assert all((staged_out / "adapter" / name).is_file() for name in ADAPTER_FILES)
+    assert cand["checkpoint_id"] == "run_stage:ep10"
+    assert cand["rgb_views"] == ["head_color", "left_wrist_color", "right_wrist_color"]

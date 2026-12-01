@@ -11,12 +11,22 @@ import argparse
 import json
 import os
 from pathlib import Path
+import sys
 import time
 
 import numpy as np
 
-from action_postprocess import ARM_SLICE_INDICES, HAND_SLICE_INDICES
-from dataset import SharpaDataset
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from infer import ensure_vendor_openpi_on_path, resolve_assets_root  # noqa: E402
+
+ensure_vendor_openpi_on_path()
+
+from action_postprocess import ARM_SLICE_INDICES, HAND_SLICE_INDICES, Joint58Postprocessor, PostprocessConfig  # noqa: E402
+from dataset import SharpaDataset  # noqa: E402
+from pi05_rxmotion import resolve_client_config_for_metadata  # noqa: E402
 
 JOINT_GROUPS = {
     "left_arm": slice(0, 7),
@@ -26,30 +36,89 @@ JOINT_GROUPS = {
     "all": slice(0, 58),
 }
 
+STRICT_DEPLOY_DEFAULTS = {
+    "max_arm_mae_rad": 0.08,
+    "max_hand_mae_rad": 0.12,
+    "max_cutover_arm_jump_rad": 0.15,
+}
 
-def _select_indices(total: int, max_samples: int, task_ids: np.ndarray | None = None) -> list[int]:
+
+def _uniform_subset(pool: list[int], count: int) -> list[int]:
+    if count <= 0 or not pool:
+        return []
+    if len(pool) <= count:
+        return list(pool)
+    picks = sorted({int(round(x)) for x in np.linspace(0, len(pool) - 1, count)})
+    return [pool[p] for p in picks]
+
+
+def _select_indices(
+    total: int,
+    max_samples: int,
+    task_ids: np.ndarray | None = None,
+    *,
+    prompt_keys: list[str] | None = None,
+    episode_ids: np.ndarray | None = None,
+) -> list[int]:
     if total <= 0:
         return []
     if max_samples <= 0 or total <= max_samples:
         return list(range(total))
-    if task_ids is not None and len(task_ids) == total:
+
+    selected: set[int] = set()
+
+    # 1) Guarantee prompt-class coverage deduplicated by actual prompt text (not multi-source numeric IDs).
+    if prompt_keys is not None and len(prompt_keys) == total:
+        groups: dict[str, list[int]] = {}
+        for i, key in enumerate(prompt_keys):
+            groups.setdefault(key, []).append(i)
+        if len(groups) > 1:
+            base_per_prompt = max(1, min(2, max_samples // len(groups)))
+            for bucket in groups.values():
+                for idx in _uniform_subset(bucket, base_per_prompt):
+                    selected.add(idx)
+    elif task_ids is not None and len(task_ids) == total:
         unique_tasks = np.unique(task_ids)
         if len(unique_tasks) > 1:
-            # Guarantee every prompt class present in the split gets representation before filling remaining budget.
-            buckets = {int(t): np.flatnonzero(task_ids == t).tolist() for t in unique_tasks}
-            selected: set[int] = set()
             base_per_task = max(1, min(2, max_samples // len(unique_tasks)))
             for t in unique_tasks:
-                b = buckets[int(t)]
-                for pos in _select_indices(len(b), base_per_task):
-                    selected.add(b[pos])
-            if len(selected) < max_samples:
-                for pos in np.linspace(0, total - 1, max_samples * 2):
-                    selected.add(int(round(pos)))
-                    if len(selected) >= max_samples:
-                        break
-            return sorted(selected)[:max_samples]
-    return sorted({int(round(x)) for x in np.linspace(0, total - 1, max_samples)})
+                bucket = np.flatnonzero(task_ids == t).tolist()
+                for idx in _uniform_subset(bucket, base_per_task):
+                    selected.add(idx)
+
+    # 2) Stratify evenly across episodes so every held-out episode receives balanced coverage.
+    if episode_ids is not None and len(episode_ids) == total and len(selected) < max_samples:
+        ep_buckets: dict[int, list[int]] = {}
+        for i, ep in enumerate(episode_ids.tolist()):
+            ep_buckets.setdefault(int(ep), []).append(i)
+        if len(ep_buckets) > 1:
+            ep_keys = sorted(ep_buckets)
+            # Allocate uniform per-episode quotas across all episodes, covering all episodes first.
+            per_ep = max(1, max_samples // len(ep_keys))
+            for ep in ep_keys:
+                bucket = ep_buckets[ep]
+                if len(selected) >= max_samples:
+                    break
+                already = [idx for idx in bucket if idx in selected]
+                need = max(0, per_ep - len(already))
+                if need > 0:
+                    unpicked = [idx for idx in bucket if idx not in selected]
+                    for idx in _uniform_subset(unpicked, min(need, max_samples - len(selected))):
+                        selected.add(idx)
+
+    # 3) Fill any remaining budget uniformly across ALL unselected indices (never stopping mid-split).
+    if len(selected) < max_samples:
+        remaining_pool = [i for i in range(total) if i not in selected]
+        for idx in _uniform_subset(remaining_pool, max_samples - len(selected)):
+            selected.add(idx)
+
+    return sorted(selected)[:max_samples]
+
+
+def _prompt_keys_for_anchors(dataset: SharpaDataset, phys_indices: np.ndarray) -> list[str]:
+    tasks = dataset.meta.get("tasks") or []
+    task_ids = np.asarray(dataset.task[phys_indices], dtype=np.int64)
+    return [tasks[int(t)] if 0 <= int(t) < len(tasks) else str(int(t)) for t in task_ids]
 
 
 def _build_obs(sample: dict, cameras: tuple[str, ...]) -> dict:
@@ -64,25 +133,31 @@ def _find_rtc_pairs(dataset: SharpaDataset, stride: int, delay: int, max_pairs: 
     """Find anchor pairs (idx1, idx2) within the same episode separated by ``stride`` frames."""
     anchor_to_idx = {int(a): i for i, a in enumerate(dataset.anchors)}
     candidates = []
-    cand_tasks = []
+    cand_phys = []
+    cand_eps = []
     for idx1, phys1 in enumerate(dataset.anchors):
         phys1 = int(phys1)
         phys2 = phys1 + stride
         idx2 = anchor_to_idx.get(phys2)
         if idx2 is None:
             continue
-        if int(dataset.episode[phys1]) != int(dataset.episode[phys2]):
+        ep1 = int(dataset.episode[phys1])
+        if ep1 != int(dataset.episode[phys2]):
             continue
         if int(dataset.target_end[phys1]) < phys1 + stride + delay:
             continue
         if int(dataset.target_end[phys2]) <= phys2 + delay:
             continue
         candidates.append((idx1, idx2))
-        cand_tasks.append(int(dataset.task[phys1]))
+        cand_phys.append(phys1)
+        cand_eps.append(ep1)
+    if not candidates:
+        return []
     picks = _select_indices(
         len(candidates),
         max_pairs,
-        task_ids=np.asarray(cand_tasks, dtype=np.int32) if cand_tasks else None,
+        prompt_keys=_prompt_keys_for_anchors(dataset, np.asarray(cand_phys, dtype=np.int64)),
+        episode_ids=np.asarray(cand_eps, dtype=np.int64),
     )
     return [candidates[i] for i in picks]
 
@@ -97,14 +172,23 @@ def evaluate_policy(
     max_rtc_pairs: int = 16,
     compare_guided: bool = False,
     max_arm_mae_rad: float | None = None,
+    max_hand_mae_rad: float | None = None,
     max_cutover_arm_jump_rad: float | None = None,
+    client_postprocess: PostprocessConfig | None = None,
 ) -> dict:
     """Run offline open-loop and simulated async RTC evaluations on ``policy``."""
     cameras = tuple(getattr(policy, "cameras", ("head_color", "left_wrist_color", "right_wrist_color")))
     horizon = int(getattr(policy, "horizon", 50))
     max_delay = int(getattr(policy, "max_delay", 10))
-    anchor_tasks = np.asarray(dataset.task[dataset.anchors], dtype=np.int32) if len(dataset) else None
-    indices = _select_indices(len(dataset), max_samples, task_ids=anchor_tasks)
+    phys_anchors = np.asarray(dataset.anchors, dtype=np.int64)
+    anchor_episodes = np.asarray(dataset.episode[phys_anchors], dtype=np.int64) if len(dataset) else None
+    anchor_prompts = _prompt_keys_for_anchors(dataset, phys_anchors) if len(dataset) else None
+    indices = _select_indices(
+        len(dataset),
+        max_samples,
+        prompt_keys=anchor_prompts,
+        episode_ids=anchor_episodes,
+    )
     if not indices:
         raise ValueError("Dataset split contains no anchors to evaluate")
 
@@ -119,6 +203,14 @@ def evaluate_policy(
     latencies_ms = []
     all_finite = True
     shape_valid = True
+
+    postproc = Joint58Postprocessor(client_postprocess) if client_postprocess is not None else None
+    pp_rate_limited_chunks = 0
+    pp_rate_limited_steps = []
+    pp_arm_clip_deltas = []
+    pp_hand_clip_deltas = []
+    pp_arm_abs_errors = []
+    pp_hand_abs_errors = []
 
     t_start = time.monotonic()
     for idx in indices:
@@ -142,6 +234,23 @@ def evaluate_policy(
             abs_errors_by_group[name].append(np.abs(sub))
             sq_errors_by_group[name].append(np.square(sub))
         state = np.asarray(sample["state"], dtype=np.float32)
+        if postproc is not None:
+            pp_pred, pp_tel = postproc.process_chunk(
+                pred,
+                anchor_state=state,
+                prefix_length=0,
+                apply_blend=False,
+            )
+            rl_steps = int(pp_tel["rate_limited_steps"])
+            pp_rate_limited_steps.append(rl_steps)
+            if rl_steps > 0:
+                pp_rate_limited_chunks += 1
+            delta = np.abs(pp_pred - pred)
+            pp_arm_clip_deltas.append(float(np.max(delta[:, ARM_SLICE_INDICES])))
+            pp_hand_clip_deltas.append(float(np.max(delta[:, HAND_SLICE_INDICES])))
+            pp_diff = pp_pred[valid] - target[valid]
+            pp_arm_abs_errors.append(np.abs(pp_diff[:, ARM_SLICE_INDICES]))
+            pp_hand_abs_errors.append(np.abs(pp_diff[:, HAND_SLICE_INDICES]))
         init_arm_jumps.append(float(np.max(np.abs(pred[0, ARM_SLICE_INDICES] - state[ARM_SLICE_INDICES]))))
         init_hand_jumps.append(float(np.max(np.abs(pred[0, HAND_SLICE_INDICES] - state[HAND_SLICE_INDICES]))))
         if horizon > 1:
@@ -166,8 +275,17 @@ def evaluate_policy(
         else:
             open_loop_groups[name] = {"mae_rad": None, "rmse_rad": None, "p95_abs_err_rad": None}
 
+    covered_episodes = len({int(anchor_episodes[i]) for i in indices}) if anchor_episodes is not None else 0
+    total_episodes = len(np.unique(anchor_episodes)) if anchor_episodes is not None else 0
+    covered_prompts = len({anchor_prompts[i] for i in indices}) if anchor_prompts is not None else 0
+    total_prompts = len(set(anchor_prompts)) if anchor_prompts is not None else 0
+
     open_loop = {
         "samples": len(indices),
+        "covered_episodes": covered_episodes,
+        "total_episodes": total_episodes,
+        "covered_prompts": covered_prompts,
+        "total_prompts": total_prompts,
         "groups": open_loop_groups,
         "initial_jump_arm_mean_rad": round(float(np.mean(init_arm_jumps)), 6) if init_arm_jumps else None,
         "initial_jump_arm_max_rad": round(float(np.max(init_arm_jumps)), 6) if init_arm_jumps else None,
@@ -179,6 +297,16 @@ def evaluate_policy(
         "latency_ms_mean": round(float(np.mean(latencies_ms)), 3) if latencies_ms else None,
         "latency_ms_p95": round(float(np.percentile(latencies_ms, 95)), 3) if latencies_ms else None,
     }
+    if postproc is not None and pp_rate_limited_steps:
+        open_loop["client_postprocess"] = {
+            "config": client_postprocess.to_dict(),
+            "rate_limited_chunk_fraction": round(pp_rate_limited_chunks / len(pp_rate_limited_steps), 4),
+            "rate_limited_steps_mean": round(float(np.mean(pp_rate_limited_steps)), 3),
+            "max_clip_delta_arm_rad": round(float(np.max(pp_arm_clip_deltas)), 6),
+            "max_clip_delta_hand_rad": round(float(np.max(pp_hand_clip_deltas)), 6),
+            "arm_mae_rad": round(float(np.mean(np.concatenate(pp_arm_abs_errors, axis=0))), 6),
+            "hand_mae_rad": round(float(np.mean(np.concatenate(pp_hand_abs_errors, axis=0))), 6),
+        }
 
     rtc_results = {}
     max_prefix_err_overall = 0.0
@@ -299,9 +427,16 @@ def evaluate_policy(
         )
         if x is not None
     ) if open_loop_groups["left_arm"]["mae_rad"] is not None else None
+    hand_mae = max(
+        x for x in (
+            open_loop_groups["left_hand"]["mae_rad"],
+            open_loop_groups["right_hand"]["mae_rad"],
+        )
+        if x is not None
+    ) if open_loop_groups["left_hand"]["mae_rad"] is not None else None
 
     requested_positive = [int(d) for d in rtc_delays if int(d) > 0]
-    checks = {
+    contract_checks = {
         "all_finite": all_finite,
         "shape_valid": shape_valid,
         "trained_rtc_prefix_exact": (
@@ -310,12 +445,18 @@ def evaluate_policy(
             else True
         ),
     }
+    checks = dict(contract_checks)
     if max_arm_mae_rad is not None and arm_mae is not None:
         checks["arm_mae_within_limit"] = arm_mae <= float(max_arm_mae_rad)
+    if max_hand_mae_rad is not None and hand_mae is not None:
+        checks["hand_mae_within_limit"] = hand_mae <= float(max_hand_mae_rad)
     if max_cutover_arm_jump_rad is not None:
         checks["cutover_arm_jump_within_limit"] = (
             evaluated_rtc_delays > 0 and max_cutover_arm_overall <= float(max_cutover_arm_jump_rad)
         )
+    quality_configured = any(
+        x is not None for x in (max_arm_mae_rad, max_hand_mae_rad, max_cutover_arm_jump_rad)
+    )
 
     return {
         "dataset": str(dataset.root),
@@ -325,6 +466,8 @@ def evaluate_policy(
         "open_loop": open_loop,
         "rtc": rtc_results,
         "checks": checks,
+        "contract_passed": all(contract_checks.values()),
+        "quality_thresholds_configured": quality_configured,
         "gate_passed": all(checks.values()),
         "elapsed_seconds": round(time.monotonic() - t_start, 2),
     }
@@ -342,13 +485,18 @@ def main():
     p.add_argument("--max-rtc-pairs", type=int, default=16)
     p.add_argument("--num-steps", type=int, default=10)
     p.add_argument("--compare-guided", action="store_true")
+    p.add_argument("--client-config", type=Path, default=None, help="Optional client JSON for rate-limit simulation")
+    p.add_argument("--no-client-postprocess", action="store_true", help="Disable client rate-limit telemetry")
+    p.add_argument("--strict-deploy-gate", action="store_true", help="Apply standard arm/hand/cutover deploy thresholds")
     p.add_argument("--max-arm-mae-rad", type=float, default=None)
+    p.add_argument("--max-hand-mae-rad", type=float, default=None)
     p.add_argument("--max-cutover-arm-jump-rad", type=float, default=None)
     p.add_argument("--output", type=Path, help="Optional JSON path to write eval_report.json")
     args = p.parse_args()
 
     checkpoint = args.checkpoint.resolve()
-    os.environ.setdefault("OPENPI_DATA_HOME", str((args.assets_root or checkpoint).resolve()))
+    resolved_assets = resolve_assets_root(checkpoint, args.assets_root)
+    os.environ["OPENPI_DATA_HOME"] = str(resolved_assets)
     os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
     from serve_pi05 import create_policy
@@ -371,7 +519,31 @@ def main():
         rtc_mode="trained",
         allow_mode_override=True,
         num_steps=args.num_steps,
+        assets_root=resolved_assets,
     )
+    client_pp = None
+    if not args.no_client_postprocess:
+        cfg_dict, _ = resolve_client_config_for_metadata(
+            policy.metadata, explicit_config_path=args.client_config
+        )
+        client_pp = PostprocessConfig.from_dict(cfg_dict.get("postprocess"))
+
+    max_arm_mae = (
+        args.max_arm_mae_rad
+        if args.max_arm_mae_rad is not None
+        else (STRICT_DEPLOY_DEFAULTS["max_arm_mae_rad"] if args.strict_deploy_gate else None)
+    )
+    max_hand_mae = (
+        args.max_hand_mae_rad
+        if args.max_hand_mae_rad is not None
+        else (STRICT_DEPLOY_DEFAULTS["max_hand_mae_rad"] if args.strict_deploy_gate else None)
+    )
+    max_cutover = (
+        args.max_cutover_arm_jump_rad
+        if args.max_cutover_arm_jump_rad is not None
+        else (STRICT_DEPLOY_DEFAULTS["max_cutover_arm_jump_rad"] if args.strict_deploy_gate else None)
+    )
+
     report = evaluate_policy(
         policy,
         dataset,
@@ -380,8 +552,10 @@ def main():
         rtc_stride=args.rtc_stride,
         max_rtc_pairs=args.max_rtc_pairs,
         compare_guided=args.compare_guided,
-        max_arm_mae_rad=args.max_arm_mae_rad,
-        max_cutover_arm_jump_rad=args.max_cutover_arm_jump_rad,
+        max_arm_mae_rad=max_arm_mae,
+        max_hand_mae_rad=max_hand_mae,
+        max_cutover_arm_jump_rad=max_cutover,
+        client_postprocess=client_pp,
     )
     if split_warning:
         report["split_warning"] = split_warning

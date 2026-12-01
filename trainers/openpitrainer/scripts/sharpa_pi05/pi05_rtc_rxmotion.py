@@ -22,12 +22,20 @@ import time
 
 import numpy as np
 
-from action_postprocess import (
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from action_postprocess import (  # noqa: E402
     ACTION_DIM,
     Joint58RTCQueue,
     concat_joint58,
 )
-from pi05_rxmotion import Pi05Joint58Client
+from pi05_rxmotion import (  # noqa: E402
+    Pi05Joint58Client,
+    resolve_client_config_for_metadata,
+    resolve_task_prompt,
+)
 
 
 class AsyncJoint58RTCController:
@@ -73,7 +81,7 @@ class AsyncJoint58RTCController:
         self.underflows: int = 0
         self.last_skip_reason: str = ""
 
-    def validate_metadata(self, metadata: dict) -> dict:
+    def validate_metadata(self, metadata: dict, *, reset_queue: bool = True) -> dict:
         self.client.validate_metadata(metadata, self.fps)
         rtc = metadata.get("rtc", {})
         mode = rtc.get("mode", "trained")
@@ -90,11 +98,16 @@ class AsyncJoint58RTCController:
                 f"queue_threshold={self.queue_threshold} must satisfy "
                 f"max_delay ({max_delay}) <= queue_threshold < horizon ({horizon})"
             )
+        if not reset_queue and (mode != self.rtc_mode or horizon != self.horizon or max_delay != self.max_delay):
+            raise ValueError(
+                f"Reconnected server RTC contract changed: mode={mode!r}, horizon={horizon}, max_delay={max_delay}"
+            )
         self.rtc_mode = mode
         self.horizon = horizon
         self.max_delay = max_delay
-        self.queue = Joint58RTCQueue(hz=self.fps, horizon=self.horizon, action_dim=ACTION_DIM)
-        self.reset()
+        if reset_queue:
+            self.queue = Joint58RTCQueue(hz=self.fps, horizon=self.horizon, action_dim=ACTION_DIM)
+            self.reset()
         return dict(rtc)
 
     def reset(self) -> None:
@@ -111,16 +124,43 @@ class AsyncJoint58RTCController:
         base = float(np.percentile(self.latencies, 95)) if self.latencies else self.initial_latency_budget_s
         return base + self.period
 
+    def _has_future_non_hold_plan(self, now_ns: int) -> bool:
+        for _, anchor_ns, actions, meta in self.queue.plans:
+            if meta.get("rtc_hold"):
+                continue
+            if anchor_ns + round(len(actions) * self.queue.period_ns) > now_ns:
+                return True
+        return False
+
     def remaining_actions(self, now_ns: int) -> int:
-        if self.hold_active:
+        if not self.hold_active:
+            return self.queue.remaining_actions(now_ns)
+        # While holding, ignore synthetic hold plans and count only upcoming real recovery actions.
+        end_ns = 0
+        start_ns: int | None = None
+        for activation_ns, anchor_ns, actions, meta in self.queue.plans:
+            if meta.get("rtc_hold"):
+                continue
+            plan_end = anchor_ns + round(len(actions) * self.queue.period_ns)
+            if plan_end <= now_ns:
+                continue
+            plan_start = max(now_ns, activation_ns)
+            if start_ns is None:
+                start_ns = plan_start
+                end_ns = plan_end
+            elif activation_ns <= end_ns:
+                end_ns = max(end_ns, plan_end)
+        if start_ns is None or end_ns <= start_ns:
             return 0
-        return self.queue.remaining_actions(now_ns)
+        return max(0, math.ceil((end_ns - start_ns) * self.fps / 1e9 - 1e-6))
 
     def should_refill(self, now_ns: int, *, pending: bool) -> bool:
         return (not pending) and (self.remaining_actions(now_ns) <= self.queue_threshold)
 
     def _append_hold_plan(self, stamp_ns: int) -> None:
         if self.last_action is None:
+            return
+        if self.queue.plans and stamp_ns < self.queue.plans[-1][0]:
             return
         held = np.repeat(self.last_action[None, :], self.horizon, axis=0)
         self.queue.plans.append((stamp_ns, stamp_ns, held, {"rtc_hold": True}))
@@ -145,8 +185,18 @@ class AsyncJoint58RTCController:
                 "state": state,
             }
 
-        if self.hold_active and self.last_action is not None:
-            self._append_hold_plan(now_ns)
+        if self.hold_active and self.last_action is not None and not self._has_future_non_hold_plan(now_ns):
+            if self.queue.at(anchor_ns) is None:
+                while (
+                    self.queue.plans
+                    and self.queue.plans[-1][3].get("rtc_hold")
+                    and self.queue.plans[-1][0] > anchor_ns
+                ):
+                    self.queue.plans.pop()
+                self._append_hold_plan(anchor_ns)
+            max_prefix_end_ns = anchor_ns + round(self.max_delay * self.queue.period_ns)
+            if self.queue.at(now_ns) is None or self.queue.at(max_prefix_end_ns) is None:
+                self._append_hold_plan(now_ns)
 
         age_s = max(0.0, (now_ns - anchor_ns) / 1e9)
         delay = max(1, math.ceil((age_s + self.latency_budget_s()) * self.fps))
@@ -211,15 +261,19 @@ class AsyncJoint58RTCController:
                 max_err = float(np.max(np.abs(raw_actions[:delay] - expected_prefix)))
                 raise ValueError(f"RTC server modified committed joint targets (max_err={max_err:.3e})")
 
+        is_bootstrap = delay == 0 and not self.queue.plans
         processed, telemetry = self.client.postprocessor.process_chunk(
             raw_actions,
             anchor_state=request["state"],
             prefix_length=delay,
-            apply_blend=False,
+            # On stationary bootstrap (delay=0, empty queue), smoothly blend from resting state
+            # and anchor playback at arrival now_ns so step 0 starts cleanly without skipping RTT ticks.
+            apply_blend=is_bootstrap,
         )
+        effective_anchor_ns = now_ns if is_bootstrap else anchor_ns
         accepted = self.queue.accept(
             processed,
-            anchor_ns=anchor_ns,
+            anchor_ns=effective_anchor_ns,
             delay=delay,
             now_ns=now_ns,
             meta={"request_s": float(request_s), "rtc_hold": False},
@@ -229,6 +283,7 @@ class AsyncJoint58RTCController:
             self._prune_old_plans(now_ns)
         return {
             "accepted": accepted,
+            "bootstrap": is_bootstrap,
             "delay": delay,
             "request_s": float(request_s),
             "obs_age_ms": round(obs_age_s * 1000.0, 2),
@@ -242,44 +297,91 @@ class AsyncJoint58RTCController:
         if sampled is not None:
             action, meta = sampled
             is_hold = bool(meta.get("rtc_hold"))
+            if is_hold:
+                if (
+                    self.recovery_started_at is not None
+                    and now_mono - self.recovery_started_at >= self.starvation_grace_s
+                ):
+                    return None, {
+                        "holding": True,
+                        "entered_hold": False,
+                        "resumed": False,
+                        "fault": "RTC starvation recovery timed out; holding last target",
+                    }
+                self.last_action = action.copy()
+                self.last_action_ns = now_ns
+                return action, {"holding": True, "entered_hold": False, "resumed": False, "fault": None}
             resumed = False
-            if self.hold_active and not is_hold:
+            if self.hold_active:
                 self.hold_active = False
                 self.recovery_started_at = None
                 resumed = True
             self.last_action = action.copy()
             self.last_action_ns = now_ns
-            return action, {"holding": is_hold, "resumed": resumed, "fault": None}
+            return action, {"holding": False, "entered_hold": False, "resumed": resumed, "fault": None}
 
         if self.queue.plans and self.last_action is not None:
             if self.starvation_grace_s <= 0:
-                return None, {"holding": True, "resumed": False, "fault": "RTC trajectory exhausted"}
+                return None, {
+                    "holding": True,
+                    "entered_hold": False,
+                    "resumed": False,
+                    "fault": "RTC trajectory exhausted",
+                }
+            entered_hold = False
             if self.recovery_started_at is None:
                 self.recovery_started_at = now_mono
                 self.hold_active = True
                 self.underflows += 1
-                while self.queue.plans and self.queue.plans[-1][0] > (self.last_action_ns or 0):
+                entered_hold = True
+                prev_ns = self.last_action_ns or now_ns
+                while self.queue.plans and self.queue.plans[-1][0] > prev_ns:
                     self.queue.plans.pop()
-                self._append_hold_plan(self.last_action_ns or now_ns)
+                self._append_hold_plan(prev_ns)
+                if self.queue.at(now_ns) is None:
+                    self._append_hold_plan(now_ns)
             elif now_mono - self.recovery_started_at >= self.starvation_grace_s:
                 return None, {
                     "holding": True,
+                    "entered_hold": False,
                     "resumed": False,
                     "fault": "RTC starvation recovery timed out; holding last target",
                 }
-            else:
+            elif not self._has_future_non_hold_plan(now_ns):
                 self._append_hold_plan(now_ns)
-            return self.last_action.copy(), {"holding": True, "resumed": False, "fault": None}
+            self.last_action_ns = now_ns
+            return self.last_action.copy(), {
+                "holding": True,
+                "entered_hold": entered_hold,
+                "resumed": False,
+                "fault": None,
+            }
 
-        return None, {"holding": False, "resumed": False, "fault": None}
+        return None, {"holding": False, "entered_hold": False, "resumed": False, "fault": None}
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--config", help="Client camera/postprocess JSON (defaults to pi05_rxmotion_3rgb.json)")
+    p.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional client camera/postprocess JSON (auto-configures from server rgb_views if omitted)",
+    )
     p.add_argument("--host", default="localhost")
     p.add_argument("--port", type=int, default=8000)
-    p.add_argument("--task", required=True)
+    p.add_argument(
+        "--task",
+        default=None,
+        help="Optional task prompt (auto-uses server metadata default_prompt if omitted)",
+    )
+    p.add_argument(
+        "--expected-checkpoint-id",
+        default=None,
+        help="Optional expected server checkpoint_id (rejects wrong model on the same port)",
+    )
+    p.add_argument("--max-arm-speed-rad-s", type=float, default=None, help="Override client arm rate limit (rad/s)")
+    p.add_argument("--max-hand-speed-rad-s", type=float, default=None, help="Override client hand rate limit (rad/s)")
     p.add_argument("--fps", type=float, default=30.0)
     p.add_argument("--queue-threshold", type=int, default=20, help="Refill when remaining actions <= threshold")
     p.add_argument("--initial-latency-budget-s", type=float, default=0.22)
@@ -287,33 +389,48 @@ def main():
     p.add_argument("--max-age", type=float, default=0.5)
     p.add_argument("--timeout", type=float, default=10.0)
     p.add_argument("--max-response-age", type=float, default=1.5)
+    p.add_argument("--dagger", action="store_true", help="Pause on human takeover; resume fresh on I")
     p.add_argument("--execute", action="store_true", help="Enable /inference/action_chunk publishing (starts paused)")
     p.add_argument("--initial-frame-config", help="Optional task initial target JSON for P return")
     args = p.parse_args()
 
-    config_path = Path(args.config) if args.config else Path(__file__).with_name("pi05_rxmotion_3rgb.json")
-    client_config = json.loads(config_path.read_text())
-    client = Pi05Joint58Client(client_config, mode="joint")
-    controller = AsyncJoint58RTCController(
-        client,
-        fps=args.fps,
-        queue_threshold=args.queue_threshold,
-        initial_latency_budget_s=args.initial_latency_budget_s,
-        starvation_grace_s=args.starvation_grace_s,
-        max_response_age_s=args.max_response_age,
-        max_age_s=args.max_age,
-    )
+    from RxTianjiSharpa.inference.transport import WebsocketTransport
+
+    transport = WebsocketTransport(args.host, args.port, args.timeout)
+    try:
+        client_config, config_source = resolve_client_config_for_metadata(
+            transport.metadata,
+            explicit_config_path=args.config,
+            max_arm_speed_rad_s=args.max_arm_speed_rad_s,
+            max_hand_speed_rad_s=args.max_hand_speed_rad_s,
+        )
+        if args.expected_checkpoint_id:
+            client_config["checkpoint_id"] = args.expected_checkpoint_id
+        task_prompt, prompt_warning = resolve_task_prompt(transport.metadata, args.task)
+        client = Pi05Joint58Client(client_config, mode="joint")
+        controller = AsyncJoint58RTCController(
+            client,
+            fps=args.fps,
+            queue_threshold=args.queue_threshold,
+            initial_latency_budget_s=args.initial_latency_budget_s,
+            starvation_grace_s=args.starvation_grace_s,
+            max_response_age_s=args.max_response_age,
+            max_age_s=args.max_age,
+        )
+        rtc_meta = controller.validate_metadata(transport.metadata)
+    except Exception:
+        transport.close()
+        raise
 
     import rclpy
     from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs.msg import CompressedImage, JointState
-    from std_msgs.msg import Bool, Float32MultiArray, MultiArrayDimension
+    from std_msgs.msg import Bool, Float32MultiArray, MultiArrayDimension, String
 
     from RxTianjiSharpa.inference.client_node import decode_rgb, validate_frames
     from RxTianjiSharpa.inference.geometry import finite
     from RxTianjiSharpa.inference.initial_frame import InitialFrameTransition, frame_keys, load_initial_frame
     from RxTianjiSharpa.inference.sensors import ObservationCache, hand_feedback_positions
-    from RxTianjiSharpa.inference.transport import WebsocketTransport
 
     cache = ObservationCache()
     robot_cache = ObservationCache()
@@ -322,6 +439,35 @@ def main():
     rclpy.init()
     node = rclpy.create_node("sharpa_pi05_rtc_client")
     subscriptions = []
+    authority_events: deque[tuple[object, object, object]] = deque()
+    authority_mode = None
+    authority_active = None
+
+    def authority_changed(msg):
+        nonlocal authority_mode, authority_active
+        value = json.loads(msg.data)
+        mode = value["collection_mode"]
+        if mode != authority_mode or value["control_active"] != authority_active:
+            authority_events.append((authority_mode, mode, value["control_active"]))
+            authority_mode = mode
+            authority_active = value["control_active"]
+
+    if args.dagger:
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+
+        subscriptions.append(
+            node.create_subscription(
+                String,
+                "/collection/control_state",
+                authority_changed,
+                QoSProfile(
+                    depth=10,
+                    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                    reliability=ReliabilityPolicy.RELIABLE,
+                ),
+            )
+        )
+
     executor_status = (False, 0.0)
     executor_events: deque[bool] = deque()
 
@@ -333,7 +479,9 @@ def main():
 
     def executor_ready():
         enabled, stamp = executor_status
-        return (not args.execute) or (enabled and (time.monotonic() - stamp < 1.0))
+        dagger_ok = (not args.dagger) or (authority_mode == 0 and authority_active)
+        exec_ok = (not args.execute) or (enabled and (time.monotonic() - stamp < 1.0))
+        return dagger_ok and exec_ok
 
     if args.execute:
         subscriptions.append(node.create_subscription(Bool, "/inference/executor_enabled", executor_changed, 1))
@@ -405,7 +553,6 @@ def main():
     spin = threading.Thread(target=spin_node, daemon=True)
     spin.start()
 
-    transport = None
     transport_broken = False
     worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pi05_rtc_infer")
     pending = None
@@ -414,19 +561,25 @@ def main():
     pending_generation = 0
 
     running = False
+    resume_requested = False
     returning = None
     return_tick = 0.0
     generation = 0
+    observation_after_ns = 0
     keyboard_open = True
     next_command_at = 0.0
+    last_command_at: float | None = None
     last_wait_log = 0.0
 
     def stop_control(reason: str) -> None:
-        nonlocal running, returning, generation, next_command_at
+        nonlocal running, resume_requested, returning, generation, next_command_at, last_command_at, observation_after_ns
         generation += 1
         running = False
+        resume_requested = False
         returning = None
         next_command_at = 0.0
+        last_command_at = None
+        observation_after_ns = 0
         controller.reset()
         node.get_logger().info(f"PAUSED ({reason})")
 
@@ -436,7 +589,7 @@ def main():
             if transport_broken:
                 transport.close()
                 transport = WebsocketTransport(args.host, args.port, args.timeout)
-                controller.validate_metadata(transport.metadata)
+                controller.validate_metadata(transport.metadata, reset_queue=False)
                 transport_broken = False
             return transport.infer(observation)
         except Exception:
@@ -444,12 +597,16 @@ def main():
             raise
 
     try:
-        transport = WebsocketTransport(args.host, args.port, args.timeout)
-        rtc_meta = controller.validate_metadata(transport.metadata)
+        if prompt_warning:
+            node.get_logger().warning(prompt_warning)
+        pp_cfg = client.postprocess_config
         print(
-            f"Ready (PI0.5 Async RTC mode={rtc_meta.get('mode')}, horizon={controller.horizon}, "
+            f"Ready (PI0.5 Async RTC ckpt={transport.metadata.get('checkpoint_id', 'unknown')}, "
+            f"mode={rtc_meta.get('mode')}, horizon={controller.horizon}, "
             f"max_delay={controller.max_delay}, threshold={controller.queue_threshold}, "
-            f"{'EXECUTE' if args.execute else 'DRY RUN'}). "
+            f"cameras={list(client.camera_order)} [{config_source}], "
+            f"limits=arm:{pp_cfg.max_arm_speed_rad_s}/hand:{pp_cfg.max_hand_speed_rad_s} rad/s, "
+            f"task={task_prompt!r}, {'EXECUTE' if args.execute else 'DRY RUN'}). "
             "m+Enter=start RTC, p+Enter=return initial target, h+Enter=pause.",
             flush=True,
         )
@@ -457,6 +614,16 @@ def main():
             while executor_events:
                 if not executor_events.popleft():
                     stop_control("executor_standby")
+            while authority_events:
+                previous, mode, active = authority_events.popleft()
+                stop_control("control_authority_changed")
+                resume_requested = previous == 2 and mode == 0 and active
+            if resume_requested and executor_ready():
+                running = True
+                resume_requested = False
+                observation_after_ns = time.time_ns()
+                next_command_at = time.monotonic()
+                node.get_logger().info("RUN: explicit resume from DAGGER with fresh observation")
             if (running or returning is not None) and not executor_ready():
                 stop_control("executor_heartbeat_lost")
 
@@ -476,6 +643,7 @@ def main():
                     else:
                         stop_control("restart_m")
                         running = True
+                        observation_after_ns = time.time_ns()
                         next_command_at = time.monotonic()
                         node.get_logger().info("RUN: async Trained-RTC active")
                 elif key == "p":
@@ -499,22 +667,7 @@ def main():
                             returning = None
                             node.get_logger().error(f"Initial target unavailable: {exc}")
 
-            if returning is not None:
-                now = time.monotonic()
-                if now < next_command_at:
-                    time.sleep(min(0.005, next_command_at - now))
-                    continue
-                frame = returning.advance(min(now - return_tick, controller.period))
-                if executor_ready():
-                    publish_vec(concat_joint58(frame))
-                return_tick = now
-                next_command_at = now + controller.period
-                continue
-
-            if not running:
-                time.sleep(0.01)
-                continue
-
+            # Always drain completed background futures even while paused or returning.
             if pending is not None and pending.done():
                 req = pending_request
                 req_gen = pending_generation
@@ -522,34 +675,78 @@ def main():
                 fut = pending
                 pending = None
                 pending_request = None
-                if req_gen != generation:
+                if (not running) or (req_gen != generation):
                     try:
                         fut.result()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        node.get_logger().warning(f"Discarded stale inference failure: {exc}")
                 else:
                     try:
                         resp = fut.result()
                         info = controller.accept_response(resp, req, now_ns=time.time_ns(), request_s=req_s)
+                        tel = info["telemetry"]
+                        if info["accepted"]:
+                            observation_after_ns = 0
                         node.get_logger().info(
-                            f"RTC chunk {'accepted' if info['accepted'] else 'late_discarded'}: "
-                            f"delay={info['delay']} rtt={req_s * 1000:.1f}ms "
-                            f"remaining={info['remaining_actions']}"
+                            f"RTC chunk {'accepted' if info['accepted'] else 'late_discarded'}"
+                            f"{' [bootstrap]' if info['bootstrap'] else ''}: "
+                            f"delay={info['delay']} rtt={req_s * 1000:.1f}ms obs_age={info['obs_age_ms']:.1f}ms "
+                            f"remaining={info['remaining_actions']} "
+                            f"init_arm_jump={tel['initial_arm_jump_rad']:.4f}rad "
+                            f"rate_limited={tel['rate_limited_steps']} clipped={tel['limit_clipped_dims']}"
                         )
                     except Exception as exc:
                         stop_control(f"rtc_error: {exc}")
                         continue
 
+            if returning is not None:
+                if robot_cache.snapshot(robot_keys, args.max_age) is None:
+                    stop_control("initial_feedback_stale")
+                    node.get_logger().error("PAUSED: initial return feedback stale; press P again after recovery")
+                    continue
+                now = time.monotonic()
+                if now < next_command_at:
+                    time.sleep(min(0.005, next_command_at - now))
+                    continue
+                was_complete = returning.complete
+                frame = returning.advance(min(now - return_tick, controller.period))
+                if executor_ready():
+                    publish_vec(concat_joint58(frame))
+                return_tick = now
+                next_command_at = now + controller.period
+                if returning.complete and not was_complete:
+                    node.get_logger().info("INITIAL_TARGET: final target sent; holding, M starts inference")
+                continue
+
+            if not running:
+                time.sleep(0.01)
+                continue
+
             now_mono = time.monotonic()
+            if robot_cache.snapshot(robot_keys, args.max_age) is None:
+                stop_control("robot_feedback_stale: " + robot_cache.wait_reason)
+                continue
+            if pending is not None and (now_mono - pending_started) > args.timeout:
+                stop_control(f"rtc_prediction_timeout ({args.timeout:.1f}s)")
+                continue
+            if last_command_at is not None and (now_mono - last_command_at) > 3.0 * controller.period:
+                stop_control("rtc_publish_deadline_missed")
+                continue
+
             now_ns = time.time_ns()
             if controller.should_refill(now_ns, pending=(pending is not None)):
-                snapshot = cache.snapshot(client.required_keys, args.max_age, alignment_backtrack=0.05)
+                snapshot = cache.snapshot(
+                    client.required_keys,
+                    args.max_age,
+                    alignment_backtrack=0.05,
+                    min_source_ns=observation_after_ns,
+                )
                 if snapshot is None:
                     if now_mono - last_wait_log > 5.0:
                         node.get_logger().warning("Waiting for fresh observations: " + cache.wait_reason)
                         last_wait_log = now_mono
                 else:
-                    req = controller.prepare_request(snapshot, args.task, now_ns)
+                    req = controller.prepare_request(snapshot, task_prompt, now_ns)
                     if req is None:
                         if now_mono - last_wait_log > 2.0:
                             node.get_logger().warning("RTC refill deferred: " + controller.last_skip_reason)
@@ -569,10 +766,17 @@ def main():
                 stop_control(status["fault"])
                 continue
             if cmd is not None:
+                if status["entered_hold"]:
+                    observation_after_ns = controller.last_action_ns or now_ns
+                    node.get_logger().warning(
+                        f"RTC buffer empty: holding last target for up to {controller.starvation_grace_s:g}s"
+                    )
                 if status["resumed"]:
+                    observation_after_ns = 0
                     node.get_logger().info("RTC resumed after starvation hold")
                 if executor_ready():
                     publish_vec(cmd)
+                last_command_at = now_mono
                 next_command_at = now_mono + controller.period
             else:
                 time.sleep(0.005)

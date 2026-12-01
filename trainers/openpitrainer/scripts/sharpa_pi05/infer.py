@@ -1,19 +1,94 @@
 """Offline Tianji + Sharpa checkpoint inference; never connects to hardware."""
 
+from __future__ import annotations
+
 import argparse
 import dataclasses
 import inspect
 import json
 import logging
+import os
 from pathlib import Path
+import sys
 
 import numpy as np
-from config import build
-from dataset import SharpaDataset
-from model import SharpaConfig
-from openpi.policies.policy_config import create_trained_policy
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_TOKENIZER_REL = Path("big_vision/paligemma_tokenizer.model")
+DEFAULT_LOCAL_ASSETS_FALLBACKS = (
+    Path.home() / ".cache/openpi",
+    Path("/mnt/data/zsh/ckpt/TJ_sharpa/lerobot_v002"),
+)
+DEFAULT_VENDOR_OPENPI_FALLBACK = Path(
+    "/mnt/workspace/zsh/worktrees/openpi-pi05-v1/trainers/openpitrainer/vendor/openpi"
+)
+
+
+def ensure_vendor_openpi_on_path() -> Path | None:
+    """Prefer the canonical vendored OpenPI checkout when available before importing openpi."""
+    script_dir = Path(__file__).resolve().parent
+    if str(script_dir) not in sys.path:
+        sys.path.insert(0, str(script_dir))
+
+    candidates: list[Path] = []
+    env_vendor = os.environ.get("OPENPI_VENDOR_ROOT", "").strip()
+    if env_vendor:
+        candidates.append(Path(env_vendor).expanduser())
+    if len(script_dir.parents) >= 2:
+        candidates.append(script_dir.parents[1] / "vendor/openpi")
+    candidates.append(DEFAULT_VENDOR_OPENPI_FALLBACK)
+
+    for vendor_root in candidates:
+        src = vendor_root / "src"
+        if not (src / "openpi/models/pi0_realtime.py").is_file():
+            continue
+        client_src = vendor_root / "packages/openpi-client/src"
+        for entry in (client_src, src):
+            if entry.is_dir():
+                text = str(entry.resolve())
+                if text in sys.path:
+                    sys.path.remove(text)
+                sys.path.insert(0, text)
+        return vendor_root.resolve()
+    return None
+
+
+def resolve_assets_root(
+    checkpoint: Path | str | None = None,
+    assets_root: Path | str | None = None,
+) -> Path:
+    """Resolve an offline directory containing ``big_vision/paligemma_tokenizer.model``."""
+    if assets_root is not None:
+        explicit = Path(assets_root).expanduser().resolve()
+        tok = explicit / DEFAULT_TOKENIZER_REL
+        if not tok.is_file():
+            raise FileNotFoundError(
+                f"Specified --assets-root does not contain {DEFAULT_TOKENIZER_REL}: {tok}"
+            )
+        return explicit
+
+    candidates: list[Path] = []
+    if checkpoint is not None:
+        candidates.append(Path(checkpoint).expanduser().resolve())
+    env_home = os.environ.get("OPENPI_DATA_HOME", "").strip()
+    if env_home:
+        candidates.append(Path(env_home).expanduser().resolve())
+    candidates.extend(p.expanduser().resolve() for p in DEFAULT_LOCAL_ASSETS_FALLBACKS)
+
+    seen: set[Path] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        if (cand / DEFAULT_TOKENIZER_REL).is_file():
+            return cand
+
+    searched = ", ".join(str(c) for c in seen)
+    raise FileNotFoundError(
+        f"Offline tokenizer {DEFAULT_TOKENIZER_REL} not found in any local assets root "
+        f"(searched: {searched}). Pass --assets-root <dir> or stage the checkpoint with stage_deploy.py."
+    )
 
 
 def _canonicalize_model_dict(raw: dict) -> dict:
@@ -61,9 +136,36 @@ def _ensure_state_clip_contract(manifest: dict) -> None:
         raise RuntimeError("Failed to enforce state_clip_range on PaligemmaTokenizer; refusing unsafe inference")
 
 
-def load_policy(checkpoint, *, install_realtime=False, sample_kwargs=None):
+def _ensure_trained_rtc_contract(manifest: dict) -> None:
+    """Verify the imported OpenPI Pi0 implementation supports Trained-RTC action_prefix arguments."""
+    if int(manifest.get("model", {}).get("train_time_rtc_max_delay", 0)) <= 0:
+        return
+    from openpi.models import pi0
+
+    sig = inspect.signature(pi0.Pi0.sample_actions)
+    if "action_prefix" not in sig.parameters or "prefix_length" not in sig.parameters:
+        raise RuntimeError(
+            f"Imported openpi.models.pi0 ({pi0.__file__}) does not support Trained-RTC "
+            "(action_prefix/prefix_length); prepend trainers/openpitrainer/vendor/openpi/src to PYTHONPATH."
+        )
+
+
+def load_policy(checkpoint, *, install_realtime=False, sample_kwargs=None, assets_root=None):
+    ensure_vendor_openpi_on_path()
     checkpoint = Path(checkpoint).resolve()
+    resolved_assets = resolve_assets_root(checkpoint, assets_root)
+    if assets_root is not None or not (
+        os.environ.get("OPENPI_DATA_HOME")
+        and (Path(os.environ["OPENPI_DATA_HOME"]) / DEFAULT_TOKENIZER_REL).is_file()
+    ):
+        os.environ["OPENPI_DATA_HOME"] = str(resolved_assets)
+
+    from config import build
+    from model import SharpaConfig
+    from openpi.policies.policy_config import create_trained_policy
+
     manifest = json.loads((checkpoint / "training_manifest.json").read_text())
+    _ensure_trained_rtc_contract(manifest)
     _ensure_state_clip_contract(manifest)
     if install_realtime:
         from openpi.models import pi0_realtime
@@ -81,13 +183,17 @@ def load_policy(checkpoint, *, install_realtime=False, sample_kwargs=None):
 
 
 if __name__ == "__main__":
+    ensure_vendor_openpi_on_path()
+    from dataset import SharpaDataset
+
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--checkpoint", required=True)
     p.add_argument("--dataset", required=True)
+    p.add_argument("--assets-root", type=Path, default=None)
     p.add_argument("--index", type=int, default=0)
     args = p.parse_args()
     sample = SharpaDataset(args.dataset)[args.index]
-    policy = load_policy(args.checkpoint)
+    policy = load_policy(args.checkpoint, assets_root=args.assets_root)
     result = policy.infer({k: sample[k] for k in ("images", "state", "prompt")})
     actions = np.asarray(result["actions"])
     if actions.shape != (50, 58) or not np.isfinite(actions).all():

@@ -12,12 +12,21 @@ import json
 import logging
 import os
 from pathlib import Path
+import sys
 
 import numpy as np
 
-from action_postprocess import ACTION_DIM, JOINTS, Joint58Postprocessor, PostprocessConfig
-from config import PI05_CONTRACT_VERSION, STATE_CLIP_RANGE
-from visual_preprocessing import CAMERAS, camera_enabled, raw_cameras
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from infer import ensure_vendor_openpi_on_path, resolve_assets_root  # noqa: E402
+
+ensure_vendor_openpi_on_path()
+
+from action_postprocess import ACTION_DIM, JOINTS, Joint58Postprocessor, PostprocessConfig  # noqa: E402
+from config import PI05_CONTRACT_VERSION, STATE_CLIP_RANGE  # noqa: E402
+from visual_preprocessing import CAMERAS, camera_enabled, raw_cameras  # noqa: E402
 
 SUPPORTED_RTC_MODES = ("trained", "guided", "off")
 DEFAULT_WARMUP_SHAPE = (720, 1280, 3)
@@ -71,9 +80,13 @@ class Pi05SharpaPolicy:
         self.enabled_cameras = [cam for cam in CAMERAS if camera_enabled(visual, cam)]
         self.warmup_shapes = _warmup_shapes(visual, self.cameras)
 
-        tasks = dataset.get("tasks") or []
-        prompt = default_prompt if default_prompt is not None else (tasks[0] if tasks else "")
+        raw_tasks = dataset.get("tasks") or []
+        supported_prompts = list(
+            dict.fromkeys(str(t).strip() for t in raw_tasks if isinstance(t, str) and str(t).strip())
+        )
+        prompt = default_prompt if default_prompt is not None else (supported_prompts[0] if supported_prompts else "")
         self.prompt = prompt
+        self.supported_prompts = supported_prompts
         self.rtc_mode = rtc_mode
         self.guidance_schedule = guidance_schedule
         self.max_guidance_weight = float(max_guidance_weight)
@@ -100,6 +113,7 @@ class Pi05SharpaPolicy:
             "rgb_views": list(self.cameras),
             "model_camera_inputs": self.enabled_cameras,
             "default_prompt": self.prompt,
+            "supported_prompts": self.supported_prompts,
             "visual_preprocessing": visual,
             "rtc_max_delay": self.max_delay,
             "rtc": {
@@ -277,6 +291,7 @@ def create_policy(
     max_guidance_weight: float = 5.0,
     allow_mode_override: bool = False,
     num_steps: int = 10,
+    assets_root: Path | None = None,
 ) -> Pi05SharpaPolicy:
     from infer import load_policy
 
@@ -289,6 +304,7 @@ def create_policy(
         checkpoint,
         install_realtime=need_realtime,
         sample_kwargs={"num_steps": int(num_steps)},
+        assets_root=assets_root,
     )
     run_name = checkpoint.parent.parent.name if checkpoint.parent.name == "checkpoints" else checkpoint.parent.name
     checkpoint_id = f"{run_name}:{checkpoint.name}"
@@ -345,10 +361,16 @@ def main():
     parser.add_argument("--max-guidance-weight", type=float, default=5.0)
     parser.add_argument("--max-arm-speed-rad-s", type=float, default=None)
     parser.add_argument("--max-hand-speed-rad-s", type=float, default=None)
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Load checkpoint, execute warm-up, print server metadata JSON, and exit without binding a port",
+    )
     args = parser.parse_args()
 
     checkpoint = args.checkpoint.resolve()
-    os.environ.setdefault("OPENPI_DATA_HOME", str((args.assets_root or checkpoint).resolve()))
+    resolved_assets = resolve_assets_root(checkpoint, args.assets_root)
+    os.environ["OPENPI_DATA_HOME"] = str(resolved_assets)
     os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
     from openpi.serving.websocket_policy_server import WebsocketPolicyServer
@@ -369,17 +391,22 @@ def main():
         max_guidance_weight=args.max_guidance_weight,
         allow_mode_override=args.allow_mode_override,
         num_steps=args.num_steps,
+        assets_root=resolved_assets,
     )
     warmup_policy(policy)
     logging.info(
-        "PI0.5-Sharpa v1.0 warm-up passed. Serving horizon=%d dim=%d cameras=%s rtc_mode=%s on %s:%d",
+        "PI0.5-Sharpa v1.0 warm-up passed. checkpoint_id=%s assets_root=%s horizon=%d dim=%d cameras=%s rtc_mode=%s",
+        policy.metadata.get("checkpoint_id"),
+        resolved_assets,
         policy.horizon,
         policy.action_dim,
         list(policy.cameras),
         policy.rtc_mode,
-        args.host,
-        args.port,
     )
+    if args.dry_run:
+        print(json.dumps(policy.metadata, ensure_ascii=False, indent=2), flush=True)
+        return
+    logging.info("Serving WebSocket policy server on %s:%d", args.host, args.port)
     WebsocketPolicyServer(
         policy, host=args.host, port=args.port, metadata=policy.metadata
     ).serve_forever()

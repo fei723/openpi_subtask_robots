@@ -49,28 +49,39 @@ python scripts/sharpa_pi05/eval_pi05.py \
   --checkpoint /path/to/checkpoints/<step> \
   --dataset /path/to/prepared_data \
   --split val --max-samples 64 --rtc-delays 0,4,8,10 \
+  --strict-deploy-gate \
   --output /path/to/eval_report.json
 ```
-Reports per-group (`left_arm`, `left_hand`, `right_arm`, `right_hand`, `all`) MAE/RMSE, first-step jump, intra-chunk jerk, and simulated async RTC cutover continuity (`delay = 0/4/8/10`) comparing Trained RTC vs Open-Loop (and optional `--compare-guided`).
+Stratifies uniformly across all episodes and deduplicated prompt texts, reports per-group (`left_arm`, `left_hand`, `right_arm`, `right_hand`, `all`) MAE/RMSE, simulated client rate-limit telemetry (`client_postprocess`), first-step jump, intra-chunk jerk, and simulated async RTC cutover continuity (`delay = 0/4/8/10`) comparing Trained RTC vs Open-Loop (and optional `--compare-guided`).
 
-### Step 4: Unified Policy Serving & RxMotion Client (Serial OR Async Trained RTC)
+### Step 4: Stage Offline-Ready Real-Robot Package (`ckpt/TJ_sharpa/`)
 ```bash
-# Server (GPU host — works for full 3-RGB AND 2-RGB WashCrop/dual-right checkpoints automatically)
+python scripts/sharpa_pi05/stage_deploy.py \
+  --checkpoint /mnt/data/zsh/runs/TJ_sharpa/openpitrainer/<run_id>/checkpoints/<step> \
+  --output /mnt/data/zsh/ckpt/TJ_sharpa/<run_id>/<label> \
+  --eval-report /path/to/eval_report.json \
+  --verify-cpu
+```
+Creates an inference-only directory (no `train_state/`) with refreshed canonical `adapter/`, bundled `big_vision/paligemma_tokenizer.model`, verified `workbench.json` + `deployment_candidate.json`, and ready-to-copy `DEPLOY_COMMANDS.md`.
+
+### Step 5: Unified Policy Serving & RxMotion Client (Serial OR Async Trained RTC)
+```bash
+# Server (GPU host — works for full 3-RGB AND 2-RGB WashCrop/dual-right automatically;
+# auto-resolves bundled/local tokenizer and vendored OpenPI; supports --dry-run)
 python adapter/serve_pi05.py \
-  --checkpoint /path/to/checkpoints/<step> \
-  --assets-root /mnt/data/zsh/ckpt/TJ_sharpa/lerobot_v002 \
+  --checkpoint /mnt/data/zsh/ckpt/TJ_sharpa/<run_id>/<label> \
   --rtc-mode trained --host 0.0.0.0 --port 8000
 
 # Option A: Real-robot Async 30 Hz Trained RTC (Recommended — zero pause between chunks!)
-# Default 3-RGB; pass --config adapter/pi05_washcrop_rxmotion.json for 2-RGB WashCrop/dual-right.
+# Automatically configures 2-RGB vs 3-RGB cameras and default prompt from server metadata.
+# Optional: --task "<prompt>", --expected-checkpoint-id <run:label>, --max-arm-speed-rad-s <rad/s>, --dagger
 python adapter/pi05_rtc_rxmotion.py \
-  --host <server-ip> --port 8000 \
-  --task "<task prompt>" --execute
+  --host <server-ip> --port 8000 --execute
 
-# Option B: Real-robot Serial fallback (uses RxTianjiSharpa client_node.py + quintic boundary blend)
+# Option B: Real-robot Serial fallback (uses RxTianjiSharpa client_node.py + quintic boundary blend;
+# also auto-configures 2-RGB vs 3-RGB cameras and default prompt when omitted)
 python adapter/pi05_rxmotion.py \
-  --host <server-ip> --port 8000 \
-  --task "<task prompt>" --execute
+  --host <server-ip> --port 8000 --execute
 ```
 
 ## 3. Generic BBox / Affordance Schema (`version: "generic_v1"` or `8`)
