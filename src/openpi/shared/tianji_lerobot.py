@@ -87,27 +87,54 @@ def conversion_reports(root):
     return reports
 
 
-def collection_batches(collection):
+def collection_entries(collection):
     path = Path(collection)
     if path.is_dir():
         path /= "dataset.json"
     config = read_json(path)
     if config.get("format") != "lerobot_v3" or "datasets" not in config:
         raise ValueError("Expected a Tianji LeRobot task dataset.json, not an MCAP manifest")
-    return [(path.parent / item["path"]).resolve() for item in config["datasets"]]
+    return [((path.parent / item["path"]).resolve(), item) for item in config["datasets"]]
+
+
+def collection_batches(collection):
+    return [root for root, _ in collection_entries(collection)]
+
+
+def _is_washed_batch(root):
+    root = Path(root)
+    success_path = root / "_SUCCESS.json"
+    if not success_path.is_file():
+        return False
+    return "cleaning_version" in read_json(success_path) and not (root / "conversion_report.json").is_file()
 
 
 def collection_identity(collection):
     """Reuse the producer's release metadata and the exact training/temporal selection."""
-    return [
-        {
-            "root": str(root),
-            "source_success": read_json(root / "_SUCCESS.json"),
-            "episode_indices": read_json(root / "train_episodes.json")["training_episode_indices"],
-            "temporal_quality": read_json(root / "temporal_quality.json"),
-        }
-        for root in collection_batches(collection)
-    ]
+    items = []
+    for root, item in collection_entries(collection):
+        episodes = item.get("episodes")
+        if _is_washed_batch(root):
+            entry = {
+                "root": str(root),
+                "source_success": read_json(root / "_SUCCESS.json"),
+                "washed": True,
+            }
+            if episodes is not None:
+                entry["episodes"] = list(episodes)
+            if item.get("frame_ranges") is not None:
+                entry["frame_ranges"] = item["frame_ranges"]
+            items.append(entry)
+        else:
+            items.append(
+                {
+                    "root": str(root),
+                    "source_success": read_json(root / "_SUCCESS.json"),
+                    "episode_indices": read_json(root / "train_episodes.json")["training_episode_indices"],
+                    "temporal_quality": read_json(root / "temporal_quality.json"),
+                }
+            )
+    return items
 
 
 def raw_source_times(root, episode_index, report, topic):
@@ -213,23 +240,35 @@ def video_frame(path, seconds):
 
 
 class LeRobotBatch:
-    def __init__(self, root):
+    def __init__(self, root, *, selected_episodes=None, frame_ranges=None):
         self.root = Path(root)
+        self.frame_ranges = frame_ranges or {}
         self.info = read_json(self.root / "meta/info.json")
         if self.info["codebase_version"] != "v3.0" or self.info["fps"] != 30:
             raise ValueError("Expected the Tianji 30Hz LeRobot v3 export")
-        quality_path = self.root / "temporal_quality.json"
-        if not quality_path.is_file():
-            raise ValueError(f"Prepare temporal quality masks before training: {self.root}")
-        self.quality = read_json(quality_path)
-        if self.quality.get("schema_id") != SCHEMA_ID:
-            raise ValueError(f"Prepare wrist-target temporal quality masks before training: {self.root}")
-        if self.quality["source_success"] != read_json(self.root / "_SUCCESS.json"):
-            raise ValueError(f"Temporal quality masks need refreshing: {self.root}")
-        selection = read_json(self.root / "train_episodes.json")
-        self.selected = selection["training_episode_indices"]
-        self.reports = conversion_reports(self.root)
-        self.mapping = read_json(self.root / "conversion_report.json")["feature_mapping"]
+        self.is_washed = _is_washed_batch(self.root)
+        if self.is_washed:
+            self.quality = None
+            self.reports = {}
+            self.mapping = {}
+            tasks_path = self.root / "meta/tasks.parquet"
+            self.default_tasks = (
+                pq.read_table(tasks_path)["task"].to_pylist() if tasks_path.is_file() else []
+            )
+        else:
+            quality_path = self.root / "temporal_quality.json"
+            if not quality_path.is_file():
+                raise ValueError(f"Prepare temporal quality masks before training: {self.root}")
+            self.quality = read_json(quality_path)
+            if self.quality.get("schema_id") != SCHEMA_ID:
+                raise ValueError(f"Prepare wrist-target temporal quality masks before training: {self.root}")
+            if self.quality["source_success"] != read_json(self.root / "_SUCCESS.json"):
+                raise ValueError(f"Temporal quality masks need refreshing: {self.root}")
+            selection = read_json(self.root / "train_episodes.json")
+            self.selected = selection["training_episode_indices"]
+            self.reports = conversion_reports(self.root)
+            self.mapping = read_json(self.root / "conversion_report.json")["feature_mapping"]
+            self.default_tasks = []
         columns = [*STATE_KEYS, *ARM_KEYS, *ACTION_KEYS, *F6_KEYS]
         table = pa.concat_tables(
             [pq.read_table(p, columns=columns) for p in sorted((self.root / "data").rglob("*.parquet"))]
@@ -264,11 +303,23 @@ class LeRobotBatch:
             if v["dtype"] == "video"
             for suffix in ("chunk_index", "file_index", "from_timestamp", "to_timestamp")
         ]
-        columns = ["episode_index", "length", "dataset_from_index", "dataset_to_index", *video_columns]
+        extra_columns = ["tasks"] if self.is_washed else []
+        columns = ["episode_index", "length", "dataset_from_index", "dataset_to_index", *extra_columns, *video_columns]
         metadata = pa.concat_tables(
             [pq.read_table(p, columns=columns) for p in sorted((self.root / "meta/episodes").rglob("*.parquet"))]
         )
         self.rows = {r["episode_index"]: r for r in metadata.to_pylist()}
+        unknown = [k for k in self.frame_ranges if int(k) not in self.rows]
+        if unknown:
+            raise ValueError(f"frame_ranges reference unknown episodes in {self.root}: {unknown[:5]}")
+        if self.is_washed:
+            if selected_episodes is not None:
+                missing = [i for i in selected_episodes if i not in self.rows]
+                if missing:
+                    raise ValueError(f"Selected episodes missing from {self.root}: {missing[:5]}")
+                self.selected = sorted(int(i) for i in selected_episodes)
+            else:
+                self.selected = sorted(self.rows)
 
     def episodes(self):
         return [LeRobotEpisode(self, i) for i in self.selected]
@@ -282,20 +333,35 @@ class LeRobotEpisode:
         self.states, self.actions = batch.states[start:end], batch.actions[start:end]
         self.joints, self.force = batch.joints[start:end], batch.force[start:end]
         self.state_valid, self.action_valid = batch.state_valid[start:end], batch.action_valid[start:end]
-        self.report = batch.reports[index]
-        self.task = self.report["task"]
+        self.frame_mask = None
+        ranges = batch.frame_ranges.get(str(index))
+        if ranges is not None:
+            self.frame_mask = np.zeros(len(self.states), dtype=bool)
+            for lo, hi in ranges:
+                self.frame_mask[max(0, int(lo)) : min(len(self.states), int(hi) + 1)] = True
+        if batch.is_washed:
+            self.report = None
+            tasks = self.row.get("tasks") or batch.default_tasks
+            self.task = tasks[0] if isinstance(tasks, list) and tasks else str(tasks or "")
+            self.times = np.rint(np.arange(len(self.states)) * 1e9 / 30).astype(np.int64)
+        else:
+            self.report = batch.reports[index]
+            self.task = self.report["task"]
+            self.times = self.report["source_grid_start_ns"] + np.rint(np.arange(len(self.states)) * 1e9 / 30).astype(
+                np.int64
+            )
         self.episode_id = f"{batch.root.name}/episode_{index:06d}"
         self.split = "train"
-        self.times = self.report["source_grid_start_ns"] + np.rint(np.arange(len(self.states)) * 1e9 / 30).astype(
-            np.int64
-        )
 
     def valid(self, features):
         valid = np.ones(len(self.states), dtype=bool)
-        invalid = self.batch.quality["episodes"][str(self.index)]["invalid_by_feature"]
-        for feature in features:
-            for start, end in invalid.get(feature, []):
-                valid[start:end] = False
+        if self.frame_mask is not None:
+            valid &= self.frame_mask
+        if not self.batch.is_washed:
+            invalid = self.batch.quality["episodes"][str(self.index)]["invalid_by_feature"]
+            for feature in features:
+                for start, end in invalid.get(feature, []):
+                    valid[start:end] = False
         if any(k in STATE_KEYS for k in features):
             valid &= self.state_valid
         if any(k in ACTION_KEYS for k in features):
@@ -317,4 +383,13 @@ class LeRobotEpisode:
 
 
 def load_episodes(collection):
-    return [episode for root in collection_batches(collection) for episode in LeRobotBatch(root).episodes()]
+    episodes = []
+    for root, item in collection_entries(collection):
+        batch = LeRobotBatch(
+            root, selected_episodes=item.get("episodes"), frame_ranges=item.get("frame_ranges")
+        )
+        for episode in batch.episodes():
+            if item.get("task"):
+                episode.task = item["task"]
+            episodes.append(episode)
+    return episodes

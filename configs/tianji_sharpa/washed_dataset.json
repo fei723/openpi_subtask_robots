@@ -1,0 +1,383 @@
+{
+  "format": "lerobot_v3",
+  "datasets": [
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/aspirate-dispense-sample-liquid-20261113_washed",
+      "task": "Aspirate sample liquid and dispense it into the extraction tray",
+      "episodes": 183,
+      "frames": 134389
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/aspirate-dispense-sample-liquid-20261116_washed",
+      "task": "Aspirate sample liquid and dispense it into the extraction tray",
+      "episodes": 313,
+      "frames": 203550
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/aspirate-dispense-sample-liquid-20261121_washed",
+      "task": "Aspirate sample liquid and dispense it into the extraction tray",
+      "episodes": 114,
+      "frames": 92754
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/aspirate-dispense-sample-liquid-20261123_washed",
+      "task": "Aspirate sample liquid and dispense it into the extraction tray",
+      "episodes": 260,
+      "frames": 143181
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/attach-right-pipette-tip-20261113_washed",
+      "task": "Attach a pipette tip with the right hand",
+      "episodes": 125,
+      "frames": 34337
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/attach-right-pipette-tip-20261116_washed",
+      "task": "Attach a pipette tip with the right hand",
+      "episodes": 119,
+      "frames": 29372
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/attach-right-pipette-tip-20261120_washed",
+      "task": "Attach a pipette tip with the right hand",
+      "episodes": 50,
+      "frames": 20176
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/attach-right-pipette-tip-20261121_washed",
+      "task": "Attach a pipette tip with the right hand",
+      "episodes": 249,
+      "frames": 81284
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/attach-right-pipette-tip-20261201_washed",
+      "task": "Attach a pipette tip with the right hand",
+      "episodes": 25,
+      "frames": 6871
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/attach-right-pipette-tip-20261202_washed",
+      "task": "Attach a pipette tip with the right hand",
+      "episodes": 275,
+      "frames": 75482
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/cap-sample-tube-and-place-on-table-20261118_washed",
+      "task": "Cap the sample tube and place it on the table",
+      "episodes": 379,
+      "frames": 250057
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/cap-sample-tube-and-place-on-table-20261119_washed",
+      "task": "Cap the sample tube and place it on the table",
+      "episodes": 104,
+      "frames": 67823
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/cap-sample-tube-and-place-on-table-20261127_washed",
+      "task": "Cap the sample tube and place it on the table",
+      "episodes": 177,
+      "frames": 136696
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/cap-sample-tube-and-place-on-table-20261203_washed",
+      "task": "Cap the sample tube and place it on the table",
+      "episodes": 189,
+      "frames": 139792
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/close-sample-tube-cap-20261109_washed",
+      "task": "Close the sample tube cap with the left hand",
+      "episodes": 160,
+      "frames": 83076
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/close-sample-tube-cap-20261110_washed",
+      "task": "Close the sample tube cap with the left hand",
+      "episodes": 134,
+      "frames": 67908
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/discard-right-pipette-tip-20261118_washed",
+      "task": "Discard the pipette tip with the right hand",
+      "episodes": 203,
+      "frames": 48119
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/discard-right-pipette-tip-20261130_washed",
+      "task": "Discard the pipette tip with the right hand",
+      "episodes": 218,
+      "frames": 89154
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/open-door-20261114_washed",
+      "task": "opendoor",
+      "episodes": 317,
+      "frames": 210761
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/open-sample-tube-cap-20261106_washed",
+      "task": "Open the sample tube cap with the left hand",
+      "episodes": 103,
+      "frames": 97908
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/open-sample-tube-cap-20261111_washed",
+      "task": "Open the sample tube cap with the left hand",
+      "episodes": 125,
+      "frames": 143440
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/open-sample-tube-cap-20261112_washed",
+      "task": "Open the sample tube cap with the left hand",
+      "episodes": 188,
+      "frames": 179910
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/open-sample-tube-cap-20261119_washed",
+      "task": "Open the sample tube cap with the left hand",
+      "episodes": 135,
+      "frames": 160591
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/open-sample-tube-cap-20261120_washed",
+      "task": "Open the sample tube cap with the left hand",
+      "episodes": 236,
+      "frames": 223690
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/pass-pipette-left-right-20261105_washed",
+      "task": "Pass the pipette from the left hand to the right hand",
+      "episodes": 106,
+      "frames": 72088
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/pass-pipette-left-right-20261106_washed",
+      "task": "Pass the pipette from the left hand to the right hand",
+      "episodes": 125,
+      "frames": 82432
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/pass-pipette-left-right-20261117_washed",
+      "task": "Pass the pipette from the left hand to the right hand",
+      "episodes": 200,
+      "frames": 120251
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/pick-reorient-place-test-tube-20261106_washed",
+      "task": "Pick up a test tube, reorient it, and place it on the rack",
+      "episodes": 23,
+      "frames": 24780
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/pick-reorient-place-test-tube-20261107_washed",
+      "task": "Pick up a test tube, reorient it, and place it on the rack",
+      "episodes": 387,
+      "frames": 277474
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/place-box-20261114_washed",
+      "task": "placebox",
+      "episodes": 53,
+      "frames": 68001
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/place-sample-tube-table-20261109_washed",
+      "task": "Place the sample tube on the table with the right hand",
+      "episodes": 221,
+      "frames": 110120
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/place-sample-tube-table-20261110_washed",
+      "task": "Place the sample tube on the table with the right hand",
+      "episodes": 188,
+      "frames": 84375
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/aspirate-dispense-sample-liquid-20261113_washed",
+      "task": "Aspirate sample liquid and dispense it into the extraction tray",
+      "episodes": 164,
+      "frames": 137660
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/aspirate-dispense-sample-liquid-20261116_washed",
+      "task": "Aspirate sample liquid and dispense it into the extraction tray",
+      "episodes": 82,
+      "frames": 76888
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/attach-right-pipette-tip-20261113_washed",
+      "task": "Attach a pipette tip with the right hand",
+      "episodes": 76,
+      "frames": 20041
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/attach-right-pipette-tip-20261116_washed",
+      "task": "Attach a pipette tip with the right hand",
+      "episodes": 110,
+      "frames": 22057
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/open-sample-tube-cap-20261111_washed",
+      "task": "Open the sample tube cap with the left hand",
+      "episodes": 6,
+      "frames": 7233
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/open-sample-tube-cap-20261112_washed",
+      "task": "Open the sample tube cap with the left hand",
+      "episodes": 65,
+      "frames": 70527
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/open-transparent-bag-both-hands-20261123_washed",
+      "task": "Open the transparent bag with both hands",
+      "episodes": 321,
+      "frames": 141740
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/open-transparent-bag-both-hands-20261126_washed",
+      "task": "Open the transparent bag with both hands",
+      "episodes": 309,
+      "frames": 139788
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/open-transparent-bag-both-hands-20261202_washed",
+      "task": "Open the transparent bag with both hands",
+      "episodes": 91,
+      "frames": 52351
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/open-transparent-bag-both-hands-20261203_washed",
+      "task": "Open the transparent bag with both hands",
+      "episodes": 32,
+      "frames": 20339
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/pick-reorient-place-test-tube-20261118_washed",
+      "task": "Pick up a test tube, reorient it, and place it on the rack",
+      "episodes": 1,
+      "frames": 650
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/pick-reorient-place-test-tube-20261119_washed",
+      "task": "Pick up a test tube, reorient it, and place it on the rack",
+      "episodes": 110,
+      "frames": 66305
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/pick-reorient-place-test-tube-20261120_washed",
+      "task": "Pick up a test tube, reorient it, and place it on the rack",
+      "episodes": 202,
+      "frames": 119463
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/pick-reorient-place-test-tube-20261124_washed",
+      "task": "Pick up a test tube, reorient it, and place it on the rack",
+      "episodes": 376,
+      "frames": 183457
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/pick-reorient-place-test-tube-20261130_washed",
+      "task": "Pick up a test tube, reorient it, and place it on the rack",
+      "episodes": 201,
+      "frames": 149807
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/pick-reorient-place-test-tube-20261201_washed",
+      "task": "Pick up a test tube, reorient it, and place it on the rack",
+      "episodes": 82,
+      "frames": 57588
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/pick-reorient-place-test-tube-20261202_washed",
+      "task": "Pick up a test tube, reorient it, and place it on the rack",
+      "episodes": 94,
+      "frames": 68795
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/pick-reorient-place-test-tube-20261203_washed",
+      "task": "Pick up a test tube, reorient it, and place it on the rack",
+      "episodes": 35,
+      "frames": 24769
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/place-box-20261117_washed",
+      "task": "placebox",
+      "episodes": 288,
+      "frames": 282778
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/pour-test-tubes-onto-table-20261118_washed",
+      "task": "Pour the test tubes from the bag onto the table",
+      "episodes": 34,
+      "frames": 30417
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/pour-test-tubes-onto-table-20261119_washed",
+      "task": "Pour the test tubes from the bag onto the table",
+      "episodes": 283,
+      "frames": 199786
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/pour-test-tubes-onto-table-20261201_washed",
+      "task": "Pour the test tubes from the bag onto the table",
+      "episodes": 60,
+      "frames": 64934
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/pour-test-tubes-onto-table-20261202_washed",
+      "task": "Pour the test tubes from the bag onto the table",
+      "episodes": 94,
+      "frames": 97270
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/pour-test-tubes-onto-table-20261203_washed",
+      "task": "Pour the test tubes from the bag onto the table",
+      "episodes": 32,
+      "frames": 34260
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/take-test-tube-bag-from-basket-place-on-table-20261120_washed",
+      "task": "Take the transparent bag of test tubes out of the basket and place it on the table",
+      "episodes": 203,
+      "frames": 57734
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/take-test-tube-bag-from-basket-place-on-table-20261202_washed",
+      "task": "Take the transparent bag of test tubes out of the basket and place it on the table",
+      "episodes": 93,
+      "frames": 32040
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/take-test-tube-bag-from-basket-place-on-table-20261203_washed",
+      "task": "Take the transparent bag of test tubes out of the basket and place it on the table",
+      "episodes": 32,
+      "frames": 10812
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v4/lerobot_washed/open-door-20261124_washed",
+      "task": "open door",
+      "episodes": 130,
+      "frames": 114802
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v4/lerobot_washed/open-door-20261125_washed",
+      "task": "open door",
+      "episodes": 201,
+      "frames": 144187
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v4/lerobot_washed/place-box-20261126_washed",
+      "task": "place box",
+      "episodes": 160,
+      "frames": 137892
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v4/lerobot_washed/place-box-20261127_washed",
+      "task": "place box",
+      "episodes": 52,
+      "frames": 50990
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "format": "lerobot_v3",
+  "datasets": [
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/middle-20261208_washed",
+      "task": "Open the sample tube cap with the left hand",
+      "episodes": [
+        0
+      ],
+      "frame_ranges": {
+        "0": [
+          [
+            0,
+            1409
+          ]
+        ]
+      },
+      "frames": 1410
+    }
+  ]
+}

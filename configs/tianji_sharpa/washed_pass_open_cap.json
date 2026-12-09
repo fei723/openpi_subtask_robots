@@ -1,0 +1,65 @@
+{
+  "format": "lerobot_v3",
+  "datasets": [
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/open-sample-tube-cap-20261106_washed",
+      "task": "Open the sample tube cap with the left hand",
+      "episodes": 103,
+      "frames": 97908
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/open-sample-tube-cap-20261111_washed",
+      "task": "Open the sample tube cap with the left hand",
+      "episodes": 125,
+      "frames": 143440
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/open-sample-tube-cap-20261112_washed",
+      "task": "Open the sample tube cap with the left hand",
+      "episodes": 188,
+      "frames": 179910
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/open-sample-tube-cap-20261119_washed",
+      "task": "Open the sample tube cap with the left hand",
+      "episodes": 135,
+      "frames": 160591
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/open-sample-tube-cap-20261120_washed",
+      "task": "Open the sample tube cap with the left hand",
+      "episodes": 236,
+      "frames": 223690
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/pass-pipette-left-right-20261105_washed",
+      "task": "Pass the pipette from the left hand to the right hand",
+      "episodes": 106,
+      "frames": 72088
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/pass-pipette-left-right-20261106_washed",
+      "task": "Pass the pipette from the left hand to the right hand",
+      "episodes": 125,
+      "frames": 82432
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v2/lerobot_washed/pass-pipette-left-right-20261117_washed",
+      "task": "Pass the pipette from the left hand to the right hand",
+      "episodes": 200,
+      "frames": 120251
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/open-sample-tube-cap-20261111_washed",
+      "task": "Open the sample tube cap with the left hand",
+      "episodes": 6,
+      "frames": 7233
+    },
+    {
+      "path": "/mnt/data/tianji-sharpa-v3/lerobot_washed/open-sample-tube-cap-20261112_washed",
+      "task": "Open the sample tube cap with the left hand",
+      "episodes": 65,
+      "frames": 70527
+    }
+  ]
+}
