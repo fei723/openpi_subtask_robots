@@ -55,6 +55,47 @@ class CheckpointWeightLoader(WeightLoader):
 
 
 @dataclasses.dataclass(frozen=True)
+class ActionDimCheckpointWeightLoader(WeightLoader):
+    """Load PI0.5 backbone, leaving incompatible action projections initialized.
+
+    Only action_in_proj/action_out_proj can change shape. Missing backbone
+    weights or other shape changes are errors. Shape placeholders are left to
+    the trainer's existing partial-parameter initialization path.
+    """
+
+    params_path: str
+
+    def load(self, params: at.Params) -> at.Params:
+        loaded = _model.restore_params(download.maybe_download(self.params_path), restore_type=np.ndarray)
+        return merge_action_dim_params(loaded, params)
+
+
+def merge_action_dim_params(loaded_params: at.Params, params: at.Params) -> at.Params:
+    reference = flax.traverse_util.flatten_dict(params, sep="/")
+    loaded = flax.traverse_util.flatten_dict(loaded_params, sep="/")
+    unexpected = loaded.keys() - reference.keys()
+    if unexpected:
+        raise ValueError(f"Unexpected checkpoint parameters: {sorted(unexpected)}")
+    result = {}
+    reinitialized = []
+    for key, expected in reference.items():
+        value = loaded.get(key)
+        is_projection = key.startswith(("action_in_proj/", "action_out_proj/"))
+        if value is None or value.shape != expected.shape:
+            if is_projection or (value is None and "lora" in key):
+                result[key] = expected
+                reinitialized.append(key)
+                continue
+            actual = None if value is None else value.shape
+            raise ValueError(f"Incompatible backbone parameter {key}: checkpoint={actual}, model={expected.shape}")
+        result[key] = value.astype(expected.dtype)
+    logger.info(
+        "Loaded %d tensors; freshly initialize action/LoRA tensors: %s", len(result) - len(reinitialized), reinitialized
+    )
+    return flax.traverse_util.unflatten_dict(result, sep="/")
+
+
+@dataclasses.dataclass(frozen=True)
 class PaliGemmaWeightLoader(WeightLoader):
     """Loads weights from the official PaliGemma checkpoint.
 

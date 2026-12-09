@@ -34,11 +34,53 @@ class Pi0Config(_model.BaseModelConfig):
     # This config option is not used directly by the model, but it is read by the ModelTransformFactory.
     discrete_state_input: bool = None  # type: ignore
 
+    # Training-time RTC: clean committed prefix, flow loss on the remaining suffix.
+    rtc_enabled: bool = False
+    rtc_max_delay: int = 16
+
+    # Optional conditional action-loss mask for policies that delegate part of
+    # the physical action to an atomic skill. When enabled, target skill values
+    # above ``skill_action_active_threshold`` mask the half-open action range
+    # [skill_action_mask_start, skill_action_mask_end). The skill dimension
+    # itself must remain outside that range and is always supervised.
+    skill_action_loss_mask: bool = False
+    skill_action_index: int = 31
+    skill_action_mask_start: int = 9
+    skill_action_mask_end: int = 31
+    # Sharpa fixes raw skill 0/1 to normalized -1/+1, so zero separates states.
+    skill_action_active_threshold: float = 0.0
+
+    pytorch_compile_mode: str | None = "max-autotune"
+
     def __post_init__(self):
+        if self.rtc_enabled and (not self.pi05 or not 0 <= self.rtc_max_delay < self.action_horizon):
+            raise ValueError("RTC requires pi05=True and 0 <= rtc_max_delay < action_horizon")
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
         if self.discrete_state_input is None:
             object.__setattr__(self, "discrete_state_input", self.pi05)
+        if self.pytorch_compile_mode is not None:
+            assert self.pytorch_compile_mode in [
+                "default",
+                "reduce-overhead",
+                "max-autotune",
+                "max-autotune-no-cudagraphs",
+            ]
+        if self.skill_action_loss_mask:
+            if not 0 <= self.skill_action_index < self.action_dim:
+                raise ValueError(
+                    f"skill_action_index must be in [0, {self.action_dim}), got {self.skill_action_index}."
+                )
+            if not 0 <= self.skill_action_mask_start < self.skill_action_mask_end <= self.action_dim:
+                raise ValueError(
+                    "skill action mask range must satisfy "
+                    f"0 <= start < end <= {self.action_dim}, got "
+                    f"[{self.skill_action_mask_start}, {self.skill_action_mask_end})."
+                )
+            if self.skill_action_mask_start <= self.skill_action_index < self.skill_action_mask_end:
+                raise ValueError(
+                    "The skill action dimension must remain supervised and cannot be inside the mask range."
+                )
 
     @property
     @override

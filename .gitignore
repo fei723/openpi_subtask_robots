@@ -1,8 +1,16 @@
-# Data directories.
-assets/
+# Data directories. train100 的 norm stats 是训练配置资产，需要随代码版本管理；
+# 其余 assets 仍保持忽略。
+assets/*
+!assets/pi05_sharpa_single_arm_train100/
+assets/pi05_sharpa_single_arm_train100/*
+!assets/pi05_sharpa_single_arm_train100/sharpa_single_arm_train100/
+assets/pi05_sharpa_single_arm_train100/sharpa_single_arm_train100/*
+!assets/pi05_sharpa_single_arm_train100/sharpa_single_arm_train100/norm_stats.json
+artifacts/
 checkpoints/
 data/
 wandb/
+open_loop_eval/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
@@ -130,6 +138,7 @@ celerybeat.pid
 # Environments
 .env
 .venv
+.venv-*/
 env/
 venv/
 ENV/

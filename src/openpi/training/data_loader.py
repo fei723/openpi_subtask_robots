@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 import openpi.models.model as _model
+import openpi.shared.normalize as _normalize
 import openpi.training.config as _config
 from openpi.training.droid_rlds_dataset import DroidRldsDataset
 import openpi.transforms as _transforms
@@ -131,6 +132,37 @@ def create_torch_dataset(
     data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
 ) -> Dataset:
     """Create a dataset for training."""
+    if data_config.lerobot_collection_path is not None:
+        from openpi.shared import tianji_lerobot
+        from openpi.shared.tianji_lerobot import read_json
+        from openpi.training.tianji_lerobot_dataset import TianjiLeRobotDataset
+
+        if data_config.norm_stats is not None:
+            profile = read_json(data_config.lerobot_norm_profile_path)
+            if profile.get("data_schema_id") != tianji_lerobot.SCHEMA_ID:
+                raise ValueError("Recompute normalization for the LeRobot wrist-target label profile")
+            if profile["dataset_identity"] != tianji_lerobot.collection_identity(data_config.lerobot_collection_path):
+                raise ValueError("LeRobot dataset or temporal masks changed; recompute normalization")
+            if profile.get("action_horizon") != action_horizon or profile.get("rgb_views") != list(
+                data_config.lerobot_rgb_views
+            ):
+                raise ValueError("LeRobot action horizon/RGB inputs changed; recompute normalization")
+
+        return TianjiLeRobotDataset(
+            data_config.lerobot_collection_path,
+            action_horizon,
+            rgb_views=data_config.lerobot_rgb_views,
+            decode_images=data_config.lerobot_decode_images,
+        )
+    if data_config.mcap_manifest_path is not None:
+        from openpi.training.tianji_mcap_dataset import TianjiMcapDataset
+
+        return TianjiMcapDataset(
+            data_config.mcap_manifest_path,
+            action_horizon,
+            fps=data_config.mcap_fps,
+            rgb_views=data_config.mcap_rgb_views,
+        )
     repo_id = data_config.repo_id
     if repo_id is None:
         raise ValueError("Repo ID is not set. Cannot create dataset.")
@@ -144,6 +176,17 @@ def create_torch_dataset(
             key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
         },
     )
+
+    if data_config.video_keys is not None:
+        requested_video_keys = set(data_config.video_keys)
+        available_video_keys = set(dataset.meta.video_keys)
+        if missing_video_keys := requested_video_keys - available_video_keys:
+            raise ValueError(f"Requested LeRobot video keys are missing: {sorted(missing_video_keys)}")
+        dataset.meta.info["features"] = {
+            key: feature
+            for key, feature in dataset.meta.info["features"].items()
+            if feature["dtype"] != "video" or key in requested_video_keys
+        }
 
     if data_config.prompt_from_task:
         dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
@@ -179,6 +222,7 @@ def transform_dataset(dataset: Dataset, data_config: _config.DataConfig, *, skip
                 "Make sure to run `scripts/compute_norm_stats.py --config-name=<your-config>`."
             )
         norm_stats = data_config.norm_stats
+        _normalize.validate_fixed_quantiles(norm_stats, data_config.fixed_quantile_stats)
 
     return TransformedDataset(
         dataset,
@@ -207,6 +251,7 @@ def transform_iterable_dataset(
                 "Make sure to run `scripts/compute_norm_stats.py --config-name=<your-config>`."
             )
         norm_stats = data_config.norm_stats
+        _normalize.validate_fixed_quantiles(norm_stats, data_config.fixed_quantile_stats)
 
     return IterableTransformedDataset(
         dataset,
@@ -449,6 +494,9 @@ class TorchDataLoader:
     def torch_loader(self) -> torch.utils.data.DataLoader:
         return self._data_loader
 
+    def __len__(self):
+        return len(self._data_loader)
+
     def __iter__(self):
         num_items = 0
         while True:
@@ -534,6 +582,9 @@ class DataLoaderImpl(DataLoader):
 
     def data_config(self) -> _config.DataConfig:
         return self._data_config
+
+    def __len__(self):
+        return len(self._data_loader)
 
     def __iter__(self):
         for batch in self._data_loader:

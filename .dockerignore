@@ -1,3 +1,16 @@
 .venv
 checkpoints
 data
+.git
+env.sh
+.env
+outputs
+assets
+dataset_quickstart
+hardware_code
+third_party
+UniVTAC
+.cache
+.pytest_cache
+**/__pycache__
+*.pyc

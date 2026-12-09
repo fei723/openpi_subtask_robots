@@ -79,7 +79,29 @@ class Policy(BasePolicy):
 
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
+        prefix = inputs.pop("rtc/action_prefix", None)
+        length = inputs.pop("rtc/inference_delay", 0)
+        if prefix is not None:
+            if not getattr(self._model, "rtc_enabled", False) or self._is_pytorch_model:
+                raise ValueError("rtc/action_prefix requires a JAX RTC policy")
+            prefix = np.asarray(prefix, dtype=np.float32)
+            if (
+                isinstance(length, bool)
+                or not isinstance(length, (int, np.integer))
+                or not 0 <= length <= self._model.rtc_max_delay
+            ):
+                raise ValueError("rtc/inference_delay must be an integer within the trained RTC delay range")
+            if prefix.shape != (length, self._model.action_dim) or not np.isfinite(prefix).all():
+                raise ValueError("rtc/action_prefix must contain inference_delay finite absolute action targets")
+            padded = np.tile(np.asarray(inputs["observation/state"]), (self._model.action_horizon, 1))
+            padded[:length] = prefix
+            # Rebase absolute targets against THIS request's measured state and
+            # apply the same normalization as training, before freezing the prefix.
+            inputs["actions"] = padded
+        elif length != 0:
+            raise ValueError("A nonzero rtc/inference_delay requires rtc/action_prefix")
         inputs = self._input_transform(inputs)
+        normalized_prefix = inputs.pop("actions") if prefix is not None else None
         if not self._is_pytorch_model:
             # Make a batch and convert to jax.Array.
             inputs = jax.tree.map(lambda x: jnp.asarray(x)[np.newaxis, ...], inputs)
@@ -91,6 +113,10 @@ class Policy(BasePolicy):
 
         # Prepare kwargs for sample_actions
         sample_kwargs = dict(self._sample_kwargs)
+        if normalized_prefix is not None:
+            sample_kwargs.update(
+                action_prefix=jnp.asarray(normalized_prefix)[None], prefix_length=jnp.asarray([length], dtype=jnp.int32)
+            )
         if noise is not None:
             noise = torch.from_numpy(noise).to(self._pytorch_device) if self._is_pytorch_model else jnp.asarray(noise)
 

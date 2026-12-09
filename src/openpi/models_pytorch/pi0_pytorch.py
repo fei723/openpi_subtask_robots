@@ -11,6 +11,28 @@ from openpi.models_pytorch.gemma_pytorch import PaliGemmaWithExpertModel
 import openpi.models_pytorch.preprocessing_pytorch as _preprocessing
 
 
+def apply_action_loss_mask(squared_error: Tensor, target_actions: Tensor, config) -> Tensor:
+    """Apply the PI0 atomic-skill action mask while preserving loss tensor shape.
+
+    Active dimensions are rescaled so the trainer's final mean is equivalent
+    to averaging only over unmasked dimensions, matching the JAX path.
+    """
+
+    if not config.skill_action_loss_mask:
+        return squared_error
+
+    skill_active = target_actions[..., config.skill_action_index] > config.skill_action_active_threshold
+    action_indices = torch.arange(squared_error.shape[-1], device=squared_error.device)
+    controlled_dimensions = (action_indices >= config.skill_action_mask_start) & (
+        action_indices < config.skill_action_mask_end
+    )
+    weights = ~(skill_active[..., None] & controlled_dimensions)
+    weights = weights.to(dtype=squared_error.dtype)
+    active_dimensions = weights.sum(dim=-1, keepdim=True).clamp_min(1.0)
+    scale = squared_error.shape[-1] / active_dimensions
+    return squared_error * weights * scale
+
+
 def get_safe_dtype(target_dtype, device_type):
     """Get a safe dtype for the given device type."""
     if device_type == "cpu":
@@ -83,6 +105,8 @@ def make_att_2d_masks(pad_masks, att_masks):
 
 class PI0Pytorch(nn.Module):
     def __init__(self, config):
+        if config.rtc_enabled:
+            raise ValueError("The Tianji RTC implementation uses JAX; run scripts/train.py, not train_pytorch.py")
         super().__init__()
         self.config = config
         self.pi05 = config.pi05
@@ -97,19 +121,20 @@ class PI0Pytorch(nn.Module):
             precision=config.dtype,
         )
 
-        self.action_in_proj = nn.Linear(32, action_expert_config.width)
-        self.action_out_proj = nn.Linear(action_expert_config.width, 32)
+        self.action_in_proj = nn.Linear(config.action_dim, action_expert_config.width)
+        self.action_out_proj = nn.Linear(action_expert_config.width, config.action_dim)
 
         if self.pi05:
             self.time_mlp_in = nn.Linear(action_expert_config.width, action_expert_config.width)
             self.time_mlp_out = nn.Linear(action_expert_config.width, action_expert_config.width)
         else:
-            self.state_proj = nn.Linear(32, action_expert_config.width)
+            self.state_proj = nn.Linear(config.action_dim, action_expert_config.width)
             self.action_time_mlp_in = nn.Linear(2 * action_expert_config.width, action_expert_config.width)
             self.action_time_mlp_out = nn.Linear(action_expert_config.width, action_expert_config.width)
 
         torch.set_float32_matmul_precision("high")
-        self.sample_actions = torch.compile(self.sample_actions, mode="max-autotune")
+        if config.pytorch_compile_mode is not None:
+            self.sample_actions = torch.compile(self.sample_actions, mode=config.pytorch_compile_mode)
 
         # Initialize gradient checkpointing flag
         self.gradient_checkpointing_enabled = False
@@ -370,7 +395,8 @@ class PI0Pytorch(nn.Module):
 
         v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
 
-        return F.mse_loss(u_t, v_t, reduction="none")
+        squared_error = F.mse_loss(u_t, v_t, reduction="none")
+        return apply_action_loss_mask(squared_error, actions, self.config)
 
     @torch.no_grad()
     def sample_actions(self, device, observation, noise=None, num_steps=10) -> Tensor:

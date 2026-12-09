@@ -5,6 +5,7 @@ from collections.abc import Sequence
 import dataclasses
 import difflib
 import logging
+import os
 import pathlib
 from typing import Any, Literal, Protocol, TypeAlias
 
@@ -20,8 +21,11 @@ import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
+import openpi.policies.sharpa_policy as sharpa_policy
+import openpi.policies.tianji_sharpa_policy as tianji_sharpa_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
+import openpi.shared.tianji_sharpa as tianji_schema
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
 import openpi.training.misc.polaris_config as polaris_config
 import openpi.training.misc.roboarena_config as roboarena_config
@@ -65,6 +69,13 @@ class AssetsConfig:
 class DataConfig:
     # LeRobot repo id. If None, fake data will be created.
     repo_id: str | None = None
+    mcap_manifest_path: str | None = None
+    mcap_fps: int = 30
+    mcap_rgb_views: tuple[str, ...] = ("head",)
+    lerobot_collection_path: str | None = None
+    lerobot_rgb_views: tuple[str, ...] = ("head", "left_wrist", "right_wrist")
+    lerobot_decode_images: bool = True
+    lerobot_norm_profile_path: str | None = None
     # Directory within the assets directory containing the data assets.
     asset_id: str | None = None
     # Contains precomputed normalization stats. If None, normalization will not be performed.
@@ -82,6 +93,10 @@ class DataConfig:
     # If true, will use quantile normalization. Otherwise, normal z-score normalization will be used.
     use_quantile_norm: bool = False
 
+    # Optional semantic quantile ranges for bounded vector dimensions. These
+    # are applied while computing stats and validated during training/inference.
+    fixed_quantile_stats: Sequence[_normalize.FixedQuantileStat] = ()
+
     # Names of keys that will be used by the data loader to generate the action sequence. The length of the
     # sequence is defined by the `action_horizon` field in the model config. This should be adjusted if your
     # LeRobot dataset is using different keys to represent the action.
@@ -89,6 +104,10 @@ class DataConfig:
 
     # If true, will use the LeRobot dataset task to define the prompt.
     prompt_from_task: bool = False
+
+    # Restricting video keys avoids decoding modalities that are not consumed
+    # by the policy.
+    video_keys: Sequence[str] | None = None
 
     # Only used for RLDS data loader (ie currently only used for DROID).
     rlds_data_dir: str | None = None
@@ -380,6 +399,170 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class LeRobotSharpaDataConfig(DataConfigFactory):
+    """LeRobot pipeline for the Sharpa single-arm + dexterous-hand setup.
+
+    The on-disk state and action are both 32D. Their first 31 dimensions are
+    the physical robot state/action and dimension 31 is respectively the
+    current atomic-skill state and the desired atomic-skill state.
+    """
+
+    default_prompt: str | None = None
+
+    # Repacking only runs for LeRobot samples. Policy clients send these
+    # canonical keys directly at inference time.
+    repack_transforms: tyro.conf.Suppress[_transforms.Group] = dataclasses.field(
+        default=_transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/image": "observation.images.head",
+                        "observation/wrist_image": "observation.images.right_hand",
+                        "observation/state": "observation.state",
+                        "actions": "action",
+                        "prompt": "prompt",
+                    }
+                )
+            ]
+        )
+    )
+    action_sequence_keys: Sequence[str] = ("action",)
+    fixed_quantile_stats: Sequence[_normalize.FixedQuantileStat] = (
+        # Rot6D already lies in [-1, 1]. Keep its six coupled components in
+        # their geometric coordinate system instead of applying independent
+        # data-dependent quantile scales and offsets.
+        *(_normalize.FixedQuantileStat("state", index, -1.0, 1.0) for index in sharpa_policy.ROTATION_6D_INDICES),
+        *(_normalize.FixedQuantileStat("actions", index, -1.0, 1.0) for index in sharpa_policy.ROTATION_6D_INDICES),
+        _normalize.FixedQuantileStat("state", sharpa_policy.SKILL_INDEX, 0.0, 1.0),
+        _normalize.FixedQuantileStat("actions", sharpa_policy.SKILL_INDEX, 0.0, 1.0),
+    )
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        if model_config.model_type is not ModelType.PI05:
+            raise ValueError(f"This Sharpa config requires PI0.5, got {model_config.model_type}.")
+        if model_config.action_dim != sharpa_policy.ACTION_DIM:
+            raise ValueError(f"Sharpa requires action_dim={sharpa_policy.ACTION_DIM}, got {model_config.action_dim}.")
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=self.repack_transforms,
+            data_transforms=_transforms.Group(
+                inputs=[sharpa_policy.SharpaInputs(model_type=model_config.model_type)],
+                outputs=[sharpa_policy.SharpaOutputs()],
+            ),
+            model_transforms=ModelTransformFactory(default_prompt=self.default_prompt)(model_config),
+            action_sequence_keys=self.action_sequence_keys,
+            fixed_quantile_stats=self.fixed_quantile_stats,
+            video_keys=("observation.images.head", "observation.images.right_hand"),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotTianjiSharpaDataConfig(DataConfigFactory):
+    """Processed LeRobot v2.1 mother data, 62D measured state/absolute target."""
+
+    default_prompt: str | None = None
+    action_sequence_keys: Sequence[str] = ("action",)
+    fixed_quantile_stats: Sequence[_normalize.FixedQuantileStat] = tuple(
+        _normalize.FixedQuantileStat(key, index, -1.0, 1.0)
+        for key in ("state", "actions")
+        for index in tianji_sharpa_policy.ROTATION_6D_INDICES
+    )
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        if model_config.model_type is not ModelType.PI05 or model_config.action_dim != 62:
+            raise ValueError("Tianji Sharpa requires PI0.5 with action_dim=62.")
+        if model_config.skill_action_loss_mask:
+            raise ValueError("The 62D bimanual interface has no atomic-skill channel.")
+        if self.repo_id and (pathlib.Path(self.repo_id) / "meta/info.json").exists():
+            tianji_schema.load_metadata(self.repo_id)
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "observation/state": "observation.state",
+                            "observation/image": "observation.images.head",
+                            "observation/left_wrist_image": "observation.images.left_hand",
+                            "observation/right_wrist_image": "observation.images.right_hand",
+                            "actions": "action",
+                            "prompt": "prompt",
+                        }
+                    )
+                ]
+            ),
+            data_transforms=_transforms.Group(
+                inputs=[tianji_sharpa_policy.TianjiSharpaInputs()],
+                outputs=[tianji_sharpa_policy.TianjiSharpaOutputs()],
+            ),
+            model_transforms=ModelTransformFactory(default_prompt=self.default_prompt)(model_config),
+            action_sequence_keys=self.action_sequence_keys,
+            fixed_quantile_stats=self.fixed_quantile_stats,
+            video_keys=("observation.images.head", "observation.images.left_hand", "observation.images.right_hand"),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class NativeTianjiMcapDataConfig(DataConfigFactory):
+    """Native recording with selected RGB views in the recorded model world/EE frames."""
+
+    manifest_path: str = "configs/tianji_sharpa/native_mcap.json"
+    fps: int = 30
+    rgb_views: tuple[str, ...] = ("head",)
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        if model_config.model_type is not ModelType.PI05 or model_config.action_dim != 62:
+            raise ValueError("Native Tianji MCAP requires PI0.5/action_dim=62.")
+        if model_config.skill_action_loss_mask:
+            raise ValueError("The native 62D interface has no atomic-skill channel.")
+        if self.rgb_views not in (("head",), ("head", "left_wrist", "right_wrist")):
+            raise ValueError("Native OpenPI supports head-only or head/left_wrist/right_wrist RGB inputs.")
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            mcap_manifest_path=self.manifest_path,
+            mcap_fps=self.fps,
+            mcap_rgb_views=self.rgb_views,
+            data_transforms=_transforms.Group(
+                inputs=[tianji_sharpa_policy.TianjiSharpaInputs(head_only=self.rgb_views == ("head",))],
+                outputs=[tianji_sharpa_policy.TianjiSharpaOutputs()],
+            ),
+            model_transforms=ModelTransformFactory()(model_config),
+            fixed_quantile_stats=LeRobotTianjiSharpaDataConfig().fixed_quantile_stats,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class TianjiLeRobotDataConfig(DataConfigFactory):
+    collection_path: str = "/mnt/data/zsh/data/TJ_sharpa/lerobot_v002/handover_pipette/dataset.json"
+    rgb_views: tuple[str, ...] = ("head", "left_wrist", "right_wrist")
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        if model_config.model_type is not ModelType.PI05 or model_config.action_dim != 62:
+            raise ValueError("Tianji LeRobot teleoperation targets require PI0.5/action_dim=62")
+        if self.rgb_views not in (("head",), ("head", "left_wrist", "right_wrist")):
+            raise ValueError("Tianji LeRobot supports head-only or head/left_wrist/right_wrist RGB inputs")
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            lerobot_collection_path=self.collection_path,
+            lerobot_rgb_views=self.rgb_views,
+            lerobot_norm_profile_path=str(
+                assets_dirs / (self.assets.asset_id or self.repo_id) / "lerobot_profile.json"
+            ),
+            data_transforms=_transforms.Group(
+                inputs=[tianji_sharpa_policy.TianjiSharpaInputs(head_only=self.rgb_views == ("head",))],
+                outputs=[tianji_sharpa_policy.TianjiSharpaOutputs()],
+            ),
+            model_transforms=ModelTransformFactory()(model_config),
+            fixed_quantile_stats=LeRobotTianjiSharpaDataConfig().fixed_quantile_stats,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class RLDSDroidDataConfig(DataConfigFactory):
     """
     Config for training on DROID, using RLDS data format (for efficient training on larger datasets).
@@ -533,6 +716,8 @@ class TrainConfig:
     num_workers: int = 2
     # Number of train steps (batches) to run.
     num_train_steps: int = 30_000
+    # When set, derive steps/save cadence from the real drop-last loader.
+    num_train_epochs: int | None = None
 
     # How often (in steps) to log training metrics.
     log_interval: int = 100
@@ -576,12 +761,113 @@ class TrainConfig:
         return nnx.All(nnx.Param, nnx.Not(self.freeze_filter))
 
     def __post_init__(self) -> None:
+        if self.num_train_epochs is not None and self.num_train_epochs <= 0:
+            raise ValueError("num_train_epochs must be positive")
         if self.resume and self.overwrite:
             raise ValueError("Cannot resume and overwrite at the same time.")
 
 
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
+    TrainConfig(
+        name="pi05_tianji_sharpa_lerobot_rtc",
+        model=pi0_config.Pi0Config(
+            pi05=True, action_dim=62, action_horizon=32, max_token_len=512, rtc_enabled=True, rtc_max_delay=16
+        ),
+        data=TianjiLeRobotDataConfig(
+            repo_id="tianji_sharpa_lerobot",
+            assets=AssetsConfig(asset_id="tianji_sharpa_lerobot"),
+            collection_path=os.environ.get(
+                "TIANJI_LEROBOT_COLLECTION", "/mnt/data/zsh/data/TJ_sharpa/lerobot_v002/attach_pipette_tip/dataset.json"
+            ),
+        ),
+        weight_loader=weight_loaders.ActionDimCheckpointWeightLoader(
+            os.environ.get("OPENPI_PRETRAIN_PARAMS", "/mnt/data/zsh/code/model/openpi/pi05_base/params")
+        ),
+        assets_base_dir=os.environ.get("TIANJI_ASSETS_DIR", "./assets"),
+        checkpoint_base_dir=os.environ.get("TIANJI_CHECKPOINT_DIR", "./checkpoints"),
+        num_train_epochs=10,
+        keep_period=1,
+        wandb_enabled=False,
+        lr_schedule=_optimizer.CosineDecaySchedule(warmup_steps=500, peak_lr=5e-5, decay_lr=5e-6),
+        policy_metadata={
+            **tianji_sharpa_policy.POLICY_METADATA,
+            "data_schema_id": "tianji_sharpa_lerobot_wrist_v1",
+            "action_semantics": "absolute_world_teleop_wrist_pose_absolute_teleop_hand_joints",
+            "pose_frame": "world",
+            "end_effectors": ["teleop_left_wrist", "teleop_right_wrist"],
+            "rgb_views": ["head", "left_wrist", "right_wrist"],
+            "training_variant": "rtc",
+            "action_horizon": 32,
+            "rtc_enabled": True,
+            "rtc_max_delay": 16,
+            "rtc": {"mode": "trained", "max_delay": 16, "control_hz": 30},
+        },
+    ),
+    TrainConfig(
+        name="pi05_tianji_sharpa_lerobot",
+        model=pi0_config.Pi0Config(pi05=True, action_dim=62, action_horizon=50, max_token_len=512),
+        data=TianjiLeRobotDataConfig(
+            repo_id="tianji_sharpa_lerobot",
+            assets=AssetsConfig(asset_id="tianji_sharpa_lerobot"),
+            collection_path=os.environ.get(
+                "TIANJI_LEROBOT_COLLECTION", "/mnt/data/zsh/data/TJ_sharpa/lerobot_v002/handover_pipette/dataset.json"
+            ),
+        ),
+        weight_loader=weight_loaders.ActionDimCheckpointWeightLoader(
+            os.environ.get("OPENPI_PRETRAIN_PARAMS", "gs://openpi-assets/checkpoints/pi05_base/params")
+        ),
+        checkpoint_base_dir=os.environ.get(
+            "TIANJI_CHECKPOINT_DIR", str(pathlib.Path.home() / ".cache/openpi/tianji_sharpa/checkpoints")
+        ),
+        policy_metadata={
+            **tianji_sharpa_policy.POLICY_METADATA,
+            "data_schema_id": "tianji_sharpa_lerobot_wrist_v1",
+            "action_semantics": "absolute_world_teleop_wrist_pose_absolute_teleop_hand_joints",
+            "pose_frame": "world",
+            "end_effectors": ["teleop_left_wrist", "teleop_right_wrist"],
+            "rgb_views": ["head", "left_wrist", "right_wrist"],
+        },
+    ),
+    TrainConfig(
+        name="pi05_tianji_sharpa_mcap",
+        model=pi0_config.Pi0Config(pi05=True, action_dim=62, action_horizon=50, max_token_len=512),
+        data=NativeTianjiMcapDataConfig(
+            repo_id="tianji_sharpa_mcap",
+            assets=AssetsConfig(asset_id="tianji_sharpa_mcap"),
+            manifest_path=os.environ.get("TIANJI_MCAP_MANIFEST", "configs/tianji_sharpa/native_mcap.json"),
+        ),
+        weight_loader=weight_loaders.ActionDimCheckpointWeightLoader(
+            os.environ.get("OPENPI_PRETRAIN_PARAMS", "gs://openpi-assets/checkpoints/pi05_base/params")
+        ),
+        checkpoint_base_dir=os.environ.get(
+            "TIANJI_CHECKPOINT_DIR", str(pathlib.Path.home() / ".cache/openpi/tianji_sharpa/checkpoints")
+        ),
+        policy_metadata={
+            **tianji_sharpa_policy.POLICY_METADATA,
+            "data_schema_id": "tianji_sharpa_native_mcap_v1",
+            "action_semantics": "absolute_model_ee_pose_absolute_sdk_hand_joints",
+            "pose_frame": "pinocchio_model_world",
+            "end_effectors": ["EE_0", "EE_1"],
+            "rgb_views": ["head"],
+        },
+    ),
+    TrainConfig(
+        name="pi05_tianji_sharpa_bimanual",
+        model=pi0_config.Pi0Config(pi05=True, action_dim=62, action_horizon=50, max_token_len=512),
+        data=LeRobotTianjiSharpaDataConfig(
+            repo_id=os.environ.get("TIANJI_DATASET_DIR", "tianji_sharpa_bimanual"),
+            assets=AssetsConfig(asset_id="tianji_sharpa_bimanual"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.ActionDimCheckpointWeightLoader(
+            os.environ.get("OPENPI_PRETRAIN_PARAMS", "gs://openpi-assets/checkpoints/pi05_base/params")
+        ),
+        checkpoint_base_dir=os.environ.get(
+            "TIANJI_CHECKPOINT_DIR", str(pathlib.Path.home() / ".cache/openpi/tianji_sharpa/checkpoints")
+        ),
+        policy_metadata=tianji_sharpa_policy.POLICY_METADATA,
+    ),
     #
     # Inference Aloha configs.
     #
@@ -844,6 +1130,101 @@ _CONFIGS = [
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         num_train_steps=30_000,
+    ),
+    #
+    # Fine-tuning PI0.5 for the Sharpa single-arm + dexterous-hand setup.
+    #
+    TrainConfig(
+        name="pi05_sharpa_single_arm",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            # 与 Sharpa skillv1 训练和真机部署统一使用 H=50。
+            action_horizon=50,
+            # 原子技能激活时由其接管 22D 灵巧手; PI0.5 继续监督
+            # 9D EE 与 skill 通道。可用 CLI 关闭, 开展无 mask 对照实验。
+            skill_action_loss_mask=True,
+            skill_action_index=sharpa_policy.SKILL_INDEX,
+            skill_action_mask_start=9,
+            skill_action_mask_end=sharpa_policy.SKILL_INDEX,
+        ),
+        data=LeRobotSharpaDataConfig(
+            # 保留旧 50-episode checkpoint 的配置与 asset ID，确保现有
+            # 真机推理仍从 checkpoint/assets/sharpa_single_arm 加载统计量。
+            repo_id="/public/hz_oss/suohang/data/eco65_sharpa_skillv1_0722_openpi_lowres",
+            assets=AssetsConfig(asset_id="sharpa_single_arm"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/public/hz_oss/suohang/model/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        num_train_steps=60_000,
+        batch_size=32,
+        num_workers=16,
+        save_interval=10_000,
+        keep_period=10_000,
+        fsdp_devices=8,
+        policy_metadata={
+            "output_schema_version": 1,
+            "state_dim": sharpa_policy.STATE_DIM,
+            "action_dim": sharpa_policy.ACTION_DIM,
+            "controller_action_dim": sharpa_policy.PHYSICAL_ACTION_DIM,
+            "skill_index": sharpa_policy.SKILL_INDEX,
+            "skill_embedded_in_actions": True,
+            "skill_score_range": [0.0, 1.0],
+            "action_semantics": "absolute_ee_pose_absolute_hand_joints_skill_score",
+            "rotation_6d_convention": "column_pair",
+            "skill_action_loss_mask_default": True,
+            "skill_action_loss_mask_range": [9, sharpa_policy.SKILL_INDEX],
+            "skill_action_loss_mask_condition": "normalized_target_skill_score>0",
+        },
+    ),
+    #
+    # 正式 train100 训练配置。使用独立 asset ID，禁止复用旧 50 集
+    # 或更早数据集的 norm stats。
+    #
+    TrainConfig(
+        name="pi05_sharpa_single_arm_train100",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=50,
+            skill_action_loss_mask=True,
+            skill_action_index=sharpa_policy.SKILL_INDEX,
+            skill_action_mask_start=9,
+            skill_action_mask_end=sharpa_policy.SKILL_INDEX,
+        ),
+        data=LeRobotSharpaDataConfig(
+            repo_id="/public/hz_oss/suohang/data/eco65_sharpa_skillv1_0722_0724_6d_lowres_train100",
+            assets=AssetsConfig(asset_id="sharpa_single_arm_train100"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/public/hz_oss/suohang/model/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        # norm stats 是小型、必须持久化的训练资产，保存在共享工程
+        # ./assets 下；只有 Orbax 训练中 checkpoint 固定写服务器本地盘。
+        checkpoint_base_dir="/root/ckpt",
+        num_train_steps=60_000,
+        batch_size=32,
+        num_workers=16,
+        save_interval=10_000,
+        keep_period=10_000,
+        fsdp_devices=8,
+        policy_metadata={
+            "output_schema_version": 1,
+            "state_dim": sharpa_policy.STATE_DIM,
+            "action_dim": sharpa_policy.ACTION_DIM,
+            "controller_action_dim": sharpa_policy.PHYSICAL_ACTION_DIM,
+            "skill_index": sharpa_policy.SKILL_INDEX,
+            "skill_embedded_in_actions": True,
+            "skill_score_range": [0.0, 1.0],
+            "action_semantics": "absolute_ee_pose_absolute_hand_joints_skill_score",
+            "rotation_6d_convention": "column_pair",
+            "skill_action_loss_mask_default": True,
+            "skill_action_loss_mask_range": [9, sharpa_policy.SKILL_INDEX],
+            "skill_action_loss_mask_condition": "normalized_target_skill_score>0",
+        },
     ),
     #
     # Fine-tuning Aloha configs.

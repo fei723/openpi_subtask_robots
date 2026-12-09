@@ -6,6 +6,7 @@ import pathlib
 import re
 import shutil
 import stat
+import subprocess
 import time
 import urllib.parse
 
@@ -80,18 +81,24 @@ def maybe_download(url: str, *, force_download: bool = False, **kwargs) -> pathl
                 else:
                     local_path.unlink()
 
-            # Download the data to a local cache.
-            logger.info(f"Downloading {url} to {local_path}")
-            scratch_path = local_path.with_suffix(".partial")
-            # So that gcsfs/aiohttp use HTTP_PROXY/HTTPS_PROXY when downloading from GCS
-            if url.strip().lower().startswith("gs://"):
-                kwargs = dict(kwargs)
-                kwargs.setdefault("session_kwargs", {})
-                kwargs["session_kwargs"] = {**kwargs["session_kwargs"], "trust_env": True}
-            _download_fsspec(url, scratch_path, **kwargs)
+            if not local_path.exists():
+                # Download the data to a local cache.
+                logger.info(f"Downloading {url} to {local_path}")
+                scratch_path = local_path.with_suffix(".partial")
+                # Route openpi-assets through gsutil to avoid gcsfs auth issues with this bucket.
+                # All other gs:// URLs (e.g. big_vision) continue to use gcsfs as normal.
+                if parsed.scheme == "gs" and parsed.netloc == "openpi-assets":
+                    _download_gsutil(url, scratch_path, **kwargs)
+                else:
+                    # So that gcsfs/aiohttp use HTTP_PROXY/HTTPS_PROXY when downloading from GCS
+                    if url.strip().lower().startswith("gs://"):
+                        kwargs = dict(kwargs)
+                        kwargs.setdefault("session_kwargs", {})
+                        kwargs["session_kwargs"] = {**kwargs["session_kwargs"], "trust_env": True}
+                    _download_fsspec(url, scratch_path, **kwargs)
 
-            shutil.move(scratch_path, local_path)
-            _ensure_permissions(local_path)
+                shutil.move(scratch_path, local_path)
+                _ensure_permissions(local_path)
 
     except PermissionError as e:
         msg = (
@@ -101,6 +108,21 @@ def maybe_download(url: str, *, force_download: bool = False, **kwargs) -> pathl
         raise PermissionError(msg) from e
 
     return local_path
+
+
+def _download_gsutil(url: str, local_path: pathlib.Path, **kwargs) -> None:
+    """Download a file or directory from GCS using gsutil if available, otherwise fall back to gcsfs."""
+    if shutil.which("gsutil") is None:
+        logger.warning(
+            "gsutil not found, falling back to gcsfs. This may fail if GCP credentials are not configured correctly."
+        )
+        _download_fsspec(url, local_path, **kwargs)
+        return
+    local_path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["gsutil", "-m", "cp", "-r", f"{url}/*", str(local_path)],
+        check=True,
+    )
 
 
 def _download_fsspec(url: str, local_path: pathlib.Path, **kwargs) -> None:

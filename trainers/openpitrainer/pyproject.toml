@@ -1,0 +1,19 @@
+[tool.pytest.ini_options]
+testpaths = [
+    "tests",
+    "scripts/sharpa_pi05/test_contract.py",
+    "scripts/sharpa_pi05/test_checkpoint_io.py",
+    "scripts/sharpa_pi05/test_bbox.py",
+    "scripts/sharpa_pi05/test_affordance_model.py",
+    "scripts/sharpa_pi05/test_dual_right_view.py",
+    "scripts/sharpa_pi05/test_visual_preprocessing.py",
+]
+pythonpath = ["scripts/sharpa_pi05"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["vendor"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
